@@ -1,0 +1,35 @@
+-- objects.lira: closures, tables and methods.
+-- Run: lira scripts/objects.lira
+
+local function make_account(owner, balance)
+  local account = { owner = owner, balance = balance }
+  function account:deposit(amount)
+    self.balance = self.balance + amount
+    return self.balance
+  end
+  function account:report()
+    return self.owner .. ": " .. self.balance
+  end
+  return account
+end
+
+local function make_counter()
+  local n = 0
+  return function()
+    n = n + 1
+    return n
+  end
+end
+
+local alice = make_account("Alice", 100)
+print(alice:report())
+print("deposit:", alice:deposit(50), "after:", alice:report())
+
+local next_id = make_counter()
+local items = { "pen", "book", "lamp" }
+for i = 1, #items do
+  print("item", next_id(), items[i])
+end
+
+local info = { name = "Lira", tags = { "fast", "small", 3 } }
+print(info.name .. " tags:", #info.tags, info.tags[1], info.tags[3])

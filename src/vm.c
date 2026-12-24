@@ -1,0 +1,723 @@
+/* Stack-based bytecode interpreter. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "interp_internal.h"
+#include "jit.h"
+
+static LiraValue *upvalue_ref(LiraInterpreter *vm, LiraUpvalue *upvalue) {
+    return upvalue->is_open ? &vm->stack[upvalue->slot] : &upvalue->closed;
+}
+
+void lira_vm_close_upvalues(LiraInterpreter *vm, size_t from) {
+    while (vm->open && vm->open->slot >= from) {
+        LiraUpvalue *upvalue = vm->open;
+        upvalue->closed = vm->stack[upvalue->slot];
+        upvalue->is_open = 0;
+        vm->open = upvalue->next_open;
+    }
+}
+
+static LiraUpvalue *capture(LiraInterpreter *vm, size_t slot) {
+    LiraUpvalue **link = &vm->open;
+    LiraUpvalue *upvalue;
+    while (*link && (*link)->slot > slot) {
+        link = &(*link)->next_open;
+    }
+    if (*link && (*link)->slot == slot) {
+        return *link;
+    }
+    /* May collect; open upvalues are roots, so `link` stays valid. */
+    upvalue = lira_upvalue_new(&vm->gc, slot);
+    if (upvalue) {
+        upvalue->next_open = *link;
+        *link = upvalue;
+    }
+    return upvalue;
+}
+
+void lira_vm_error_source(LiraInterpreter *vm) {
+    const char *source;
+    size_t n;
+    if (vm->nframes <= 0) {
+        return;
+    }
+    source = vm->frames[vm->nframes - 1].proto->source;
+    if (!source) {
+        vm->error->source[0] = '\0';
+        return;
+    }
+    n = strlen(source);
+    if (n >= sizeof vm->error->source) { /* keep the file name end */
+        source += n - (sizeof vm->error->source - 4u);
+        snprintf(vm->error->source, sizeof vm->error->source, "...%s", source);
+    } else {
+        memcpy(vm->error->source, source, n + 1u);
+    }
+}
+
+static int is_bad_key(LiraInterpreter *vm, LiraValue key, LiraLoc loc) {
+    if (key.type == LIRA_VAL_NIL) {
+        lira_interp_error_at(vm, loc, "table index is nil");
+        return 1;
+    }
+    if (key.type == LIRA_VAL_NUMBER && key.as.number != key.as.number) {
+        lira_interp_error_at(vm, loc, "table index is NaN");
+        return 1;
+    }
+    return 0;
+}
+
+/* Counts a call or loop iteration and compiles the prototype once hot. */
+static void heat(LiraInterpreter *vm, LiraProto *proto) {
+    if (!vm->jit_enabled || proto->jit ||
+        proto->heat > vm->jit_threshold) {
+        return;
+    }
+    if (proto->heat++ == vm->jit_threshold) {
+        proto->jit = lira_jit_compile(proto);
+        if (proto->jit) {
+            vm->jit_compiled++;
+        }
+    }
+}
+
+/* Moves `n` results down to `dst`, padded or cut to `want` (-1 = all).
+ * Returns how many are there now. */
+static int place(LiraValue *dst, const LiraValue *src, int n, int want) {
+    int i;
+    if (want < 0) {
+        want = n;
+    }
+    if (n > 0 && want > 0) {
+        memmove(dst, src, (size_t)(n < want ? n : want) * sizeof(LiraValue));
+    }
+    for (i = n; i < want; i++) {
+        dst[i] = lira_value_nil();
+    }
+    return want;
+}
+
+/* Starts a call of stack[func]. Returns 1 when a frame was pushed, 2 when a
+ * builtin already ran (its results are in place, *count of them), 0 on error. */
+static int precall(LiraInterpreter *vm, size_t func, int nargs, int want,
+                   LiraLoc loc, int *count) {
+    LiraValue *callee = &vm->stack[func];
+    if (callee->type == LIRA_VAL_CLOSURE && callee->as.closure->proto) {
+        /* Protos are owned by the interpreter, never const. */
+        LiraProto *proto = (LiraProto *)callee->as.closure->proto;
+        LiraFrame *frame;
+        size_t base = func + 1u;
+        int params = (int)proto->param_count;
+        int extra = 0;
+        if (vm->nframes > LIRA_VM_MAX_DEPTH - 1 ||
+            base + (size_t)nargs + proto->max_stack + LIRA_STACK_MARGIN >
+                LIRA_STACK_SIZE) {
+            lira_interp_error_at(vm, loc, "stack overflow");
+            return 0;
+        }
+        while (nargs < params) {
+            vm->stack[base + (size_t)nargs++] = lira_value_nil();
+        }
+        if (proto->is_vararg) {
+            /* Rearrange [params][extra] into [extra][params]. */
+            extra = nargs - params;
+            if (extra > 0) {
+                LiraValue *args = &vm->stack[base];
+                int i, j, pass;
+                int from[3] = {0, params, 0};
+                int to[3] = {params, nargs, nargs};
+                for (pass = 0; pass < 3; pass++) { /* rotate by reversals */
+                    for (i = from[pass], j = to[pass] - 1; i < j; i++, j--) {
+                        LiraValue swap = args[i];
+                        args[i] = args[j];
+                        args[j] = swap;
+                    }
+                }
+            }
+            base += (size_t)extra;
+        }
+        frame = &vm->frames[vm->nframes++];
+        frame->proto = proto;
+        frame->closure = callee->as.closure;
+        frame->ip = proto->code;
+        frame->base = base;
+        frame->ret = func;
+        frame->want = want;
+        frame->nvarargs = extra;
+        heat(vm, proto);
+        return 1;
+    }
+    if (callee->type == LIRA_VAL_NATIVE || callee->type == LIRA_VAL_CFUNC) {
+        int n;
+        vm->sp = func + 1u + (size_t)nargs;
+        if (vm->sp + LIRA_STACK_MARGIN > LIRA_STACK_SIZE) {
+            lira_interp_error_at(vm, loc, "stack overflow");
+            return 0;
+        }
+        n = callee->type == LIRA_VAL_NATIVE
+                ? callee->as.native->fn(vm, nargs, callee + 1)
+                : lira_ffi_call(vm, callee->as.cfunc, nargs, callee + 1);
+        if (n < 0) {
+            if (vm->error->line == 0) { /* raised by the builtin itself */
+                vm->error->line = loc.line;
+                vm->error->column = loc.column;
+                lira_vm_error_source(vm);
+            }
+            return 0;
+        }
+        *count = place(callee, callee + 1, n, want);
+        return 2;
+    }
+    if (callee->type == LIRA_VAL_CLOSURE) {
+        lira_interp_error_at(vm, loc,
+                             "cannot call a tree-walker function from here");
+        return 0;
+    }
+    lira_interp_error_at(vm, loc, "attempt to call a %s value",
+                         lira_value_type_name(callee->type));
+    return 0;
+}
+
+/* The method table used when a value is indexed, or NULL. */
+static const LiraTable *indexable(const LiraInterpreter *vm, LiraValue v) {
+    if (v.type == LIRA_VAL_TABLE) {
+        return v.as.table;
+    }
+    if (v.type == LIRA_VAL_LIBRARY) {
+        return vm->library_lib;
+    }
+    if (v.type == LIRA_VAL_BUFFER) {
+        return vm->buffer_lib;
+    }
+    return v.type == LIRA_VAL_STRING ? vm->string_lib : NULL;
+}
+
+/* Runs frames until only `entry` of them remain. */
+static int execute(LiraInterpreter *vm, int entry) {
+    LiraFrame *frame;
+    const LiraInstr *ip;
+    const LiraValue *k;
+    LiraValue *slots;
+    LiraValue *top;
+    LiraInstr instr;
+    int count;
+
+#define LOAD()                              \
+    do {                                    \
+        frame = &vm->frames[vm->nframes - 1]; \
+        ip = frame->ip;                     \
+        k = frame->proto->constants;        \
+        slots = vm->stack + frame->base;    \
+    } while (0)
+
+    LOAD();
+    top = slots + frame->proto->param_count;
+
+#define LOC (frame->proto->locs[ip - 1 - frame->proto->code])
+/* Publish the live stack height before anything that may collect garbage. */
+#define SYNC() (vm->sp = (size_t)(top - vm->stack))
+#define THROW(...)                                  \
+    do {                                            \
+        lira_interp_error_at(vm, LOC, __VA_ARGS__); \
+        return 0;                                   \
+    } while (0)
+#define NOT_NUMBER(v) \
+    THROW("attempt to perform arithmetic on a %s value", \
+          lira_value_type_name((v).type))
+#define SET_NUMBER(dst, n)         \
+    do {                           \
+        double result_ = (n);      \
+        (dst).type = LIRA_VAL_NUMBER; \
+        (dst).as.number = result_; \
+    } while (0)
+#define SET_BOOL(dst, v)         \
+    do {                         \
+        int result_ = (v);       \
+        (dst).type = LIRA_VAL_BOOL; \
+        (dst).as.boolean = result_; \
+    } while (0)
+#define ARITH(expression)                                        \
+    do {                                                         \
+        double a, b;                                             \
+        if (top[-2].type != LIRA_VAL_NUMBER) NOT_NUMBER(top[-2]); \
+        if (top[-1].type != LIRA_VAL_NUMBER) NOT_NUMBER(top[-1]); \
+        a = top[-2].as.number;                                   \
+        b = top[-1].as.number;                                   \
+        top--;                                                   \
+        SET_NUMBER(top[-1], expression);                         \
+    } while (0)
+#define ARITH_K(expression)                                      \
+    do {                                                         \
+        double a, b = k[LIRA_ARG(instr)].as.number;              \
+        if (top[-1].type != LIRA_VAL_NUMBER) NOT_NUMBER(top[-1]); \
+        a = top[-1].as.number;                                   \
+        SET_NUMBER(top[-1], expression);                         \
+    } while (0)
+#define COMPARE(binop, cop)                                             \
+    do {                                                                \
+        if (top[-2].type == LIRA_VAL_NUMBER &&                          \
+            top[-1].type == LIRA_VAL_NUMBER) {                          \
+            SET_BOOL(top[-2], top[-2].as.number cop top[-1].as.number); \
+        } else if (!lira_op_compare(vm, binop, top[-2], top[-1], LOC,   \
+                                    &top[-2])) {                        \
+            return 0;                                                   \
+        }                                                               \
+        top--;                                                          \
+    } while (0)
+#define COMPARE_K(binop, cop)                                          \
+    do {                                                               \
+        if (top[-1].type == LIRA_VAL_NUMBER) {                         \
+            SET_BOOL(top[-1],                                          \
+                     top[-1].as.number cop k[LIRA_ARG(instr)].as.number); \
+        } else if (!lira_op_compare(vm, binop, top[-1],                \
+                                    k[LIRA_ARG(instr)], LOC, &top[-1])) { \
+            return 0;                                                  \
+        }                                                              \
+    } while (0)
+
+    for (;;) {
+        /* Native code runs as far as it can; the instruction it stops at is
+         * then interpreted below. */
+        if (frame->proto->jit && vm->jit_enabled) {
+            size_t at = (size_t)(ip - frame->proto->code);
+            if (lira_jit_can_enter(frame->proto->jit, at)) {
+                at = lira_jit_run(frame->proto->jit, vm, frame->closure,
+                                  slots, at);
+                ip = frame->proto->code + at;
+                top = slots + frame->proto->depths[at];
+            }
+        }
+        instr = *ip++;
+        switch ((LiraOpcode)LIRA_OPCODE(instr)) {
+            case OP_CONST:
+                *top++ = k[LIRA_ARG(instr)];
+                break;
+            case OP_NIL:
+                *top++ = lira_value_nil();
+                break;
+            case OP_TRUE:
+                *top++ = lira_value_bool(1);
+                break;
+            case OP_FALSE:
+                *top++ = lira_value_bool(0);
+                break;
+            case OP_POP:
+                top -= LIRA_ARG(instr);
+                break;
+            case OP_GETLOCAL:
+                *top++ = slots[LIRA_ARG(instr)];
+                break;
+            case OP_SETLOCAL:
+                slots[LIRA_ARG(instr)] = *--top;
+                break;
+            case OP_GETUPVAL:
+                *top++ = *upvalue_ref(
+                    vm, frame->closure->upvalues[LIRA_ARG(instr)]);
+                break;
+            case OP_SETUPVAL:
+                *upvalue_ref(vm, frame->closure->upvalues[LIRA_ARG(instr)]) =
+                    *--top;
+                break;
+            case OP_GETGLOBAL:
+                *top++ = vm->globals->bindings[LIRA_ARG(instr)].value;
+                break;
+            case OP_SETGLOBAL:
+                vm->globals->bindings[LIRA_ARG(instr)].value = *--top;
+                break;
+            case OP_CLOSE:
+                lira_vm_close_upvalues(vm, frame->base + LIRA_ARG(instr));
+                top = slots + LIRA_ARG(instr);
+                break;
+            case OP_NEWTABLE: {
+                LiraTable *table;
+                SYNC();
+                table = lira_table_new(&vm->gc);
+                if (!table) THROW("out of memory");
+                *top++ = lira_value_table(table);
+                break;
+            }
+            case OP_SETARRAY:
+                SYNC();
+                if (!lira_table_set(&vm->gc, top[-2].as.table,
+                                    lira_value_number((double)LIRA_ARG(instr)),
+                                    top[-1])) {
+                    THROW("out of memory");
+                }
+                top--;
+                break;
+            case OP_SETNAMED:
+                SYNC();
+                if (!lira_table_set(&vm->gc, top[-2].as.table,
+                                    k[LIRA_ARG(instr)], top[-1])) {
+                    THROW("out of memory");
+                }
+                top--;
+                break;
+            case OP_SETPAIR:
+                if (is_bad_key(vm, top[-2], LOC)) return 0;
+                SYNC();
+                if (!lira_table_set(&vm->gc, top[-3].as.table, top[-2],
+                                    top[-1])) {
+                    THROW("out of memory");
+                }
+                top -= 2;
+                break;
+            case OP_CHECKTABLE:
+                if (top[-1].type != LIRA_VAL_TABLE) {
+                    THROW("attempt to index a %s value",
+                          lira_value_type_name(top[-1].type));
+                }
+                break;
+            case OP_GETINDEX: {
+                LiraValue value = lira_value_nil();
+                const LiraTable *table = indexable(vm, top[-2]);
+                if (!table) {
+                    THROW("attempt to index a %s value",
+                          lira_value_type_name(top[-2].type));
+                }
+                if (!lira_table_get(table, top[-1], &value)) {
+                    value = lira_value_nil();
+                }
+                top--;
+                top[-1] = value;
+                break;
+            }
+            case OP_GETFIELD: {
+                LiraValue value = lira_value_nil();
+                const LiraTable *table = indexable(vm, top[-1]);
+                if (!table) {
+                    THROW("attempt to index a %s value",
+                          lira_value_type_name(top[-1].type));
+                }
+                if (!lira_table_get(table, k[LIRA_ARG(instr)], &value)) {
+                    value = lira_value_nil();
+                }
+                top[-1] = value;
+                break;
+            }
+            case OP_SETINDEX: /* value object key */
+                if (top[-2].type != LIRA_VAL_TABLE) {
+                    THROW("attempt to index a %s value",
+                          lira_value_type_name(top[-2].type));
+                }
+                if (is_bad_key(vm, top[-1], LOC)) return 0;
+                SYNC();
+                if (!lira_table_set(&vm->gc, top[-2].as.table, top[-1],
+                                    top[-3])) {
+                    THROW("out of memory");
+                }
+                top -= 3;
+                break;
+            case OP_SETFIELD: /* value object */
+                if (top[-1].type != LIRA_VAL_TABLE) {
+                    THROW("attempt to index a %s value",
+                          lira_value_type_name(top[-1].type));
+                }
+                SYNC();
+                if (!lira_table_set(&vm->gc, top[-1].as.table,
+                                    k[LIRA_ARG(instr)], top[-2])) {
+                    THROW("out of memory");
+                }
+                top -= 2;
+                break;
+            case OP_SELF: {
+                LiraValue method = lira_value_nil();
+                const LiraTable *table = indexable(vm, top[-1]);
+                if (!table) {
+                    THROW("attempt to index a %s value",
+                          lira_value_type_name(top[-1].type));
+                }
+                if (!lira_table_get(table, k[LIRA_ARG(instr)], &method)) {
+                    method = lira_value_nil();
+                }
+                top[0] = top[-1];
+                top[-1] = method;
+                top++;
+                break;
+            }
+            case OP_ADD: ARITH(a + b); break;
+            case OP_SUB: ARITH(a - b); break;
+            case OP_MUL: ARITH(a * b); break;
+            case OP_DIV: ARITH(a / b); break;
+            case OP_IDIV: ARITH(floor(a / b)); break;
+            case OP_MOD: ARITH(lira_mod(a, b)); break;
+            case OP_POW: ARITH(pow(a, b)); break;
+            case OP_ADDK: ARITH_K(a + b); break;
+            case OP_SUBK: ARITH_K(a - b); break;
+            case OP_MULK: ARITH_K(a * b); break;
+            case OP_MODK: ARITH_K(lira_mod(a, b)); break;
+            case OP_CONCAT:
+                SYNC(); /* both operands stay on the stack while allocating */
+                if (!lira_op_concat(vm, top[-2], top[-1], LOC, &top[-2])) {
+                    return 0;
+                }
+                top--;
+                break;
+            case OP_EQ:
+                SET_BOOL(top[-2], lira_value_equal(top[-2], top[-1]));
+                top--;
+                break;
+            case OP_NE:
+                SET_BOOL(top[-2], !lira_value_equal(top[-2], top[-1]));
+                top--;
+                break;
+            case OP_LT: COMPARE(LIRA_BINOP_LT, <); break;
+            case OP_LE: COMPARE(LIRA_BINOP_LE, <=); break;
+            case OP_GT: COMPARE(LIRA_BINOP_GT, >); break;
+            case OP_GE: COMPARE(LIRA_BINOP_GE, >=); break;
+            case OP_LTK: COMPARE_K(LIRA_BINOP_LT, <); break;
+            case OP_LEK: COMPARE_K(LIRA_BINOP_LE, <=); break;
+            case OP_GTK: COMPARE_K(LIRA_BINOP_GT, >); break;
+            case OP_GEK: COMPARE_K(LIRA_BINOP_GE, >=); break;
+            case OP_NEG:
+                if (top[-1].type != LIRA_VAL_NUMBER) NOT_NUMBER(top[-1]);
+                top[-1].as.number = -top[-1].as.number;
+                break;
+            case OP_NOT:
+                SET_BOOL(top[-1], !lira_value_is_truthy(top[-1]));
+                break;
+            case OP_LEN:
+                if (top[-1].type == LIRA_VAL_STRING) {
+                    SET_NUMBER(top[-1], (double)top[-1].as.string.length);
+                } else if (top[-1].type == LIRA_VAL_BUFFER) {
+                    SET_NUMBER(top[-1], (double)top[-1].as.buffer->length);
+                } else if (top[-1].type == LIRA_VAL_TABLE) {
+                    SET_NUMBER(top[-1],
+                               (double)top[-1].as.table->array_len);
+                } else {
+                    THROW("attempt to get length of a %s value",
+                          lira_value_type_name(top[-1].type));
+                }
+                break;
+            case OP_JUMP:
+                if (frame->proto->code + LIRA_ARG(instr) < ip) {
+                    heat(vm, frame->proto); /* back edge */
+                }
+                ip = frame->proto->code + LIRA_ARG(instr);
+                break;
+            case OP_JUMPIFNOT:
+                if (!lira_value_is_truthy(*--top)) {
+                    ip = frame->proto->code + LIRA_ARG(instr);
+                }
+                break;
+            case OP_JUMPIF:
+                if (lira_value_is_truthy(*--top)) {
+                    ip = frame->proto->code + LIRA_ARG(instr);
+                }
+                break;
+            case OP_AND:
+                if (!lira_value_is_truthy(top[-1])) {
+                    ip = frame->proto->code + LIRA_ARG(instr);
+                } else {
+                    top--;
+                }
+                break;
+            case OP_OR:
+                if (lira_value_is_truthy(top[-1])) {
+                    ip = frame->proto->code + LIRA_ARG(instr);
+                } else {
+                    top--;
+                }
+                break;
+            case OP_FORCHECK: {
+                static const char *const what[] = {"initial value", "limit",
+                                                   "step"};
+                size_t which = LIRA_ARG(instr);
+                LiraValue value = top[(long)which - 3];
+                if (value.type != LIRA_VAL_NUMBER) {
+                    THROW("'for' %s must be a number", what[which]);
+                }
+                if (which == 2u && value.as.number == 0.0) {
+                    THROW("'for' step is zero");
+                }
+                break;
+            }
+            case OP_FORTEST: {
+                const LiraValue *hidden = &slots[LIRA_ARG(instr)];
+                double current = hidden[0].as.number;
+                double limit = hidden[1].as.number;
+                if (hidden[2].as.number > 0.0 ? current <= limit
+                                              : current >= limit) {
+                    *top++ = hidden[0];
+                    ip++; /* skip the exit jump */
+                }
+                break;
+            }
+            case OP_FORSTEP: {
+                LiraValue *hidden = &slots[LIRA_ARG(instr)];
+                double next = hidden[0].as.number + hidden[2].as.number;
+                if (next == hidden[0].as.number) {
+                    ip++; /* no progress: fall out past the back jump */
+                } else {
+                    hidden[0].as.number = next;
+                }
+                break;
+            }
+            case OP_CLOSURE: {
+                const LiraProto *proto =
+                    frame->proto->children[LIRA_ARG(instr)];
+                LiraClosure *closure;
+                size_t i;
+                SYNC();
+                closure = lira_closure_new_proto(&vm->gc, proto);
+                if (!closure) THROW("out of memory");
+                *top++ = lira_value_closure(closure); /* root it first */
+                SYNC();
+                for (i = 0; i < proto->upvalue_count; i++) {
+                    const LiraUpvalDesc *d = &proto->upvalues[i];
+                    closure->upvalues[i] =
+                        d->from_local
+                            ? capture(vm, frame->base + d->index)
+                            : frame->closure->upvalues[d->index];
+                    if (!closure->upvalues[i]) THROW("out of memory");
+                }
+                break;
+            }
+            case OP_CALL: {
+                LiraValue *callee = slots + LIRA_ARG(instr);
+                int nargs = LIRA_B(instr) ? (int)LIRA_B(instr) - 1
+                                          : (int)(top - callee) - 1;
+                int want = (int)LIRA_C(instr) - 1;
+                int kind;
+                frame->ip = ip;
+                top = callee + 1 + nargs;
+                SYNC();
+                kind = precall(vm, (size_t)(callee - vm->stack), nargs, want,
+                               LOC, &count);
+                if (kind == 0) return 0;
+                if (kind == 2) {
+                    top = callee + count;
+                    break;
+                }
+                LOAD();
+                top = slots + frame->proto->param_count;
+                break;
+            }
+            case OP_RETURN: {
+                LiraValue *first = slots + LIRA_ARG(instr);
+                int n = LIRA_B(instr) ? (int)LIRA_B(instr) - 1
+                                      : (int)(top - first);
+                LiraValue *dst = vm->stack + frame->ret;
+                lira_vm_close_upvalues(vm, frame->base);
+                count = place(dst, first, n, frame->want);
+                top = dst + count;
+                if (--vm->nframes == entry) {
+                    SYNC();
+                    return 1;
+                }
+                LOAD();
+                break;
+            }
+            case OP_VARARG: {
+                LiraValue *dst = slots + LIRA_ARG(instr);
+                int n = frame->nvarargs;
+                int want = (int)LIRA_C(instr) - 1;
+                if ((size_t)(dst - vm->stack) + (size_t)n +
+                        LIRA_STACK_MARGIN > LIRA_STACK_SIZE) {
+                    THROW("stack overflow");
+                }
+                count = place(dst, slots - n, n, want);
+                top = dst + count;
+                break;
+            }
+            case OP_SETLIST: {
+                LiraValue *table = slots + LIRA_ARG(instr);
+                double key = (double)LIRA_B(instr);
+                LiraValue *item;
+                SYNC();
+                for (item = table + 1; item < top; item++, key += 1.0) {
+                    if (!lira_table_set(&vm->gc, table->as.table,
+                                        lira_value_number(key), *item)) {
+                        THROW("out of memory");
+                    }
+                }
+                top = table + 1;
+                break;
+            }
+            case OP_TFORPREP: {
+                LiraValue *slot = slots + LIRA_ARG(instr);
+                if (slot->type == LIRA_VAL_TABLE) {
+                    SYNC();
+                    if (!lira_lib_pairs(vm, slot)) THROW("out of memory");
+                } else if (slot->type != LIRA_VAL_CLOSURE &&
+                           slot->type != LIRA_VAL_CFUNC &&
+                           slot->type != LIRA_VAL_NATIVE) {
+                    THROW("attempt to iterate over a %s value",
+                          lira_value_type_name(slot->type));
+                }
+                break;
+            }
+            case OP_TFORTEST: {
+                LiraValue *hidden = slots + LIRA_ARG(instr);
+                if (hidden[3].type != LIRA_VAL_NIL) {
+                    hidden[2] = hidden[3];
+                    ip++; /* skip the exit jump */
+                }
+                break;
+            }
+        }
+    }
+}
+
+int lira_vm_call(LiraInterpreter *vm, size_t func, int nargs, int want) {
+    LiraLoc nowhere = {0, 0};
+    int entry = vm->nframes;
+    int count = 0;
+    int kind;
+    int ok = 1;
+    if (vm->native_depth >= LIRA_MAX_NATIVE_DEPTH) {
+        lira_throw(vm, "stack overflow");
+        return -1;
+    }
+    vm->native_depth++;
+    kind = precall(vm, func, nargs, want, nowhere, &count);
+    if (kind == 1) {
+        ok = execute(vm, entry);
+        if (ok) {
+            count = (int)(vm->sp - func);
+        }
+    }
+    vm->native_depth--;
+    if (kind == 0 || !ok) {
+        return -1;
+    }
+    vm->sp = func + (size_t)count;
+    return count;
+}
+
+int lira_vm_run(LiraInterpreter *vm, LiraProto *proto, LiraError *error) {
+    LiraFrame *frame = &vm->frames[0];
+    int ok;
+    vm->error = error;
+    vm->has_err_value = 0;
+    vm->err_value = lira_value_nil();
+    vm->native_depth = 0;
+    if (proto->max_stack + LIRA_STACK_MARGIN > LIRA_STACK_SIZE) {
+        LiraLoc nowhere = {0, 0};
+        lira_interp_error_at(vm, nowhere, "stack overflow");
+        return 0;
+    }
+    vm->stack[0] = lira_value_nil();
+    frame->proto = proto;
+    frame->closure = NULL;
+    frame->ip = proto->code;
+    frame->base = 1;
+    frame->ret = 0;
+    frame->want = 0;
+    frame->nvarargs = 0;
+    vm->nframes = 1;
+    vm->sp = 1;
+    heat(vm, proto);
+    ok = execute(vm, 0);
+    /* Closures may outlive a failed run, so detach them from the stack. */
+    lira_vm_close_upvalues(vm, 0);
+    vm->sp = 0;
+    vm->nframes = 0;
+    vm->has_err_value = 0;
+    vm->err_value = lira_value_nil();
+    vm->error = NULL;
+    return ok;
+}

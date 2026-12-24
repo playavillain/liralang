@@ -1,0 +1,75 @@
+-- A tour of the Lira standard library.
+
+-- basics
+print("types:", type(1), type("a"), type({}), type(print), type(nil), type(true))
+print("numbers:", tonumber("42") + 1, tonumber("ff", 16), tostring(10) .. "%")
+
+-- multiple returns and varargs
+local function stats(...)
+  local list = {...}
+  return math.min(...), math.max(...), table.reduce(list, function(a, b) return a + b end)
+end
+print("min/max/sum:", stats(4, 8, 1, 9))
+
+-- tables
+local nums = {5, 3, 9, 1}
+table.sort(nums)
+table.insert(nums, 10)
+table.insert(nums, 1, 0)
+print("list:", table.concat(nums, ", "))
+print("removed:", table.remove(nums), table.remove(nums, 1))
+local squares = table.map(nums, function(n) return n * n end)
+local big = table.filter(squares, function(n) return n > 5 end)
+print("map/filter:", table.concat(squares, " "), "|", table.concat(big, " "))
+print("search:", table.contains(nums, 9), table.index_of(nums, 9))
+print("slice:", unpack(table.slice(nums, 2, 3)))
+print("copies:", #table.copy(nums), #table.reverse(nums), table.pack(1, 2, 3).n)
+
+local hero = {name = "Lira", hp = 100}
+for key, value in pairs(hero) do print("  field", key, value) end
+print("field count:", table.count(hero), #table.keys(hero), #table.values(hero))
+for i, v in ipairs({"a", "b"}) do write(i, ":", v, " ") end
+print()
+
+-- strings
+local text = "  Hello, Lira!  "
+local clean = text:trim()
+print(clean:upper(), clean:lower(), #clean, clean:sub(1, 5), clean:reverse())
+print(clean:replace("Lira", "World"))
+print(clean:starts_with("Hell"), clean:ends_with("!"), clean:contains("Lira"))
+print(clean:find("Lira"))
+print(("a,b,c"):split(",")[2], ("ha"):rep(3), ("A"):byte(), string.char(76, 117, 97))
+print(string.format("%s: %d points, %.1f%%", "total", 250, 99.44))
+
+-- math
+print(math.floor(-2.5), math.ceil(-2.5), math.abs(-3), math.sqrt(16))
+print(math.round(math.pi, 3), math.clamp(12, 0, 10), math.sign(-8), math.fmod(7, 3))
+math.randomseed(1)
+local roll = math.random(1, 6)
+print("die roll in range:", roll >= 1 and roll <= 6)
+
+-- errors
+local ok, err = pcall(function() error({reason = "out of mana"}) end)
+print("pcall:", ok, err.reason)
+print("pcall:", pcall(function() local x = nil return x.field end))
+
+-- conveniences beyond Lua
+local total = 0
+for i = 1, 20 do
+  if i % 2 != 0 then continue end
+  total += i
+end
+local msg = "sum of even numbers"
+msg ..= ": " .. total
+print(msg)
+
+-- files and time
+local path = "lira_demo.txt"
+assert(file.write(path, "line 1\n"))
+assert(file.append(path, "line 2\n"))
+print("file:", file.exists(path), #file.read(path):split("\n"))
+print("missing file:", file.read("no/such/file") == nil)
+print("clock works:", os.time() > 0, os.clock() >= 0)
+
+local name = input("What is your name? ")
+print("hello, " .. (name or "stranger"))

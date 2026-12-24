@@ -1,0 +1,8 @@
+-- table writes, reads and short-lived objects
+local total = 0
+for round = 1, 200 do
+  local t = {}
+  for i = 1, 2000 do t[i] = { v = i } end
+  for i = 1, #t do total = total + t[i].v end
+end
+print(total)

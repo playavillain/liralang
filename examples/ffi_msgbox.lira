@@ -1,0 +1,20 @@
+-- Calling a system function through ffi.
+-- Windows: shows a native message box.
+-- Elsewhere: calls strlen from libc instead.
+
+if ffi.os == "windows" then
+    local user32 = ffi.load("user32.dll")
+    -- MessageBoxW rather than MessageBoxA: the "wstr" type converts to UTF-16,
+    -- so non-ASCII text (Cyrillic here) displays correctly.
+    local message_box = user32:bind("MessageBoxW", "i32",
+                                    {"ptr", "wstr", "wstr", "u32"})
+
+    local MB_YESNO, MB_ICONQUESTION, IDYES = 0x4, 0x20, 6
+    local answer = message_box(nil, "Привет из Lira! Does it work?", "Lira FFI",
+                               bit.bor(MB_YESNO, MB_ICONQUESTION))
+    print(answer == IDYES and "Answer: yes" or "Answer: no")
+else
+    local libc = ffi.load(ffi.os == "macos" and "libSystem.dylib" or "libc.so.6")
+    local strlen = libc:bind("strlen", "i64", {"str"})
+    print("strlen('Lira FFI') = " .. strlen("Lira FFI"))
+end

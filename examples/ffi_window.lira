@@ -1,0 +1,112 @@
+-- A Windows window with a spinning OpenGL 1.1 triangle, without any C code.
+-- Close it with the close button or Esc.
+
+if ffi.os ~= "windows" then
+    print("This example runs on Windows only.")
+    return
+end
+
+local user32 = ffi.load("user32.dll")
+local gdi32 = ffi.load("gdi32.dll")
+local gl32 = ffi.load("opengl32.dll")
+
+local CreateWindowExW = user32:bind("CreateWindowExW", "ptr",
+    {"u32", "wstr", "wstr", "u32", "i32", "i32", "i32", "i32",
+     "ptr", "ptr", "ptr", "ptr"})
+local IsWindow = user32:bind("IsWindow", "i32", {"ptr"})
+local DestroyWindow = user32:bind("DestroyWindow", "i32", {"ptr"})
+local PeekMessageW = user32:bind("PeekMessageW", "i32",
+                                 {"ptr", "ptr", "u32", "u32", "u32"})
+local TranslateMessage = user32:bind("TranslateMessage", "i32", {"ptr"})
+local DispatchMessageW = user32:bind("DispatchMessageW", "i64", {"ptr"})
+local ValidateRect = user32:bind("ValidateRect", "i32", {"ptr", "ptr"})
+local GetClientRect = user32:bind("GetClientRect", "i32", {"ptr", "ptr"})
+local GetAsyncKeyState = user32:bind("GetAsyncKeyState", "i32", {"i32"})
+local GetForegroundWindow = user32:bind("GetForegroundWindow", "ptr")
+local GetDC = user32:bind("GetDC", "ptr", {"ptr"})
+local ReleaseDC = user32:bind("ReleaseDC", "i32", {"ptr", "ptr"})
+
+local ChoosePixelFormat = gdi32:bind("ChoosePixelFormat", "i32", {"ptr", "ptr"})
+local SetPixelFormat = gdi32:bind("SetPixelFormat", "i32", {"ptr", "i32", "ptr"})
+local SwapBuffers = gdi32:bind("SwapBuffers", "i32", {"ptr"})
+
+local wglCreateContext = gl32:bind("wglCreateContext", "ptr", {"ptr"})
+local wglMakeCurrent = gl32:bind("wglMakeCurrent", "i32", {"ptr", "ptr"})
+local wglDeleteContext = gl32:bind("wglDeleteContext", "i32", {"ptr"})
+local glViewport = gl32:bind("glViewport", "void", {"i32", "i32", "i32", "i32"})
+local glClearColor = gl32:bind("glClearColor", "void", {"f32", "f32", "f32", "f32"})
+local glClear = gl32:bind("glClear", "void", {"u32"})
+local glLoadIdentity = gl32:bind("glLoadIdentity", "void")
+local glRotatef = gl32:bind("glRotatef", "void", {"f32", "f32", "f32", "f32"})
+local glBegin = gl32:bind("glBegin", "void", {"u32"})
+local glEnd = gl32:bind("glEnd", "void")
+local glColor3f = gl32:bind("glColor3f", "void", {"f32", "f32", "f32"})
+local glVertex2f = gl32:bind("glVertex2f", "void", {"f32", "f32"})
+
+-- The predefined "STATIC" window class is used because a custom window
+-- procedure needs C-to-Lira callbacks, which ffi does not have yet.
+local WS_OVERLAPPEDWINDOW, WS_VISIBLE = 0x00CF0000, 0x10000000
+local CW_USEDEFAULT = 0x80000000
+local hwnd = CreateWindowExW(0, "STATIC", "Lira + OpenGL",
+    bit.bor(WS_OVERLAPPEDWINDOW, WS_VISIBLE),
+    CW_USEDEFAULT, CW_USEDEFAULT, 640, 480, nil, nil, nil, nil)
+assert(hwnd ~= ffi.nullptr, "CreateWindowExW failed")
+local dc = GetDC(hwnd)
+
+-- PIXELFORMATDESCRIPTOR: 40 bytes, offsets as in wingdi.h.
+local pfd = buffer.new(40)
+pfd:write_u16(40)                      -- nSize
+pfd:write_u16(1)                       -- nVersion
+pfd:write_u32(bit.bor(0x4, 0x20, 0x1)) -- window, OpenGL, double buffer
+pfd:write_u8(0)                        -- PFD_TYPE_RGBA
+pfd:write_u8(32)                       -- cColorBits
+pfd:seek_write(23)
+pfd:write_u8(24)                       -- cDepthBits
+
+local format = ChoosePixelFormat(dc, pfd)
+assert(format ~= 0 and SetPixelFormat(dc, format, pfd) ~= 0, "no suitable pixel format")
+local context = wglCreateContext(dc)
+assert(context ~= ffi.nullptr and wglMakeCurrent(dc, context) ~= 0,
+       "cannot create an OpenGL context")
+
+local msg = buffer.new(48)  -- MSG structure
+local rect = buffer.new(16) -- RECT structure
+local GL_TRIANGLES, GL_COLOR_BUFFER_BIT, VK_ESCAPE = 4, 0x4000, 0x1B
+local start = os.ticks()
+
+while IsWindow(hwnd) ~= 0 do
+    ValidateRect(hwnd, nil) -- or STATIC paints over the frame
+    while PeekMessageW(msg, nil, 0, 0, 1) ~= 0 do
+        TranslateMessage(msg)
+        DispatchMessageW(msg)
+    end
+    if IsWindow(hwnd) == 0 then break end
+
+    if GetForegroundWindow() == hwnd
+       and bit.band(GetAsyncKeyState(VK_ESCAPE), 0x8000) ~= 0 then
+        break
+    end
+
+    GetClientRect(hwnd, rect)
+    rect:seek_read(8)
+    glViewport(0, 0, rect:read_i32(), rect:read_i32())
+
+    glClearColor(0.08, 0.09, 0.14, 1)
+    glClear(GL_COLOR_BUFFER_BIT)
+    glLoadIdentity()
+    glRotatef((os.ticks() - start) * 0.06, 0, 0, 1)
+    glBegin(GL_TRIANGLES)
+    glColor3f(1, 0.3, 0.3); glVertex2f(0, 0.7)
+    glColor3f(0.3, 1, 0.3); glVertex2f(-0.6, -0.35)
+    glColor3f(0.3, 0.5, 1); glVertex2f(0.6, -0.35)
+    glEnd()
+    SwapBuffers(dc)
+    os.sleep(10)
+end
+
+wglMakeCurrent(nil, nil)
+wglDeleteContext(context)
+if IsWindow(hwnd) ~= 0 then
+    ReleaseDC(hwnd, dc)
+    DestroyWindow(hwnd)
+end

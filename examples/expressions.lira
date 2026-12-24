@@ -1,0 +1,20 @@
+-- Expressions and basic constructs: tables, functions, `..`, `#`.
+-- Run: lira examples/expressions.lira
+-- Show the syntax tree instead:
+--   lira --dump-ast examples/expressions.lira
+local a, b = 1 + 2 * 3, (1 + 2) * 3
+local power = -2 ^ 2 ^ 3
+local text = "hello\n" .. "world"
+local tbl = {1, 2, x = 3, [a] = 4}
+
+if a < b and text ~= "" then
+  local function fib(n)
+    if n < 2 then return n end
+    return fib(n - 1) + fib(n - 2)
+  end
+  tbl.answer = fib(10)
+else
+  print("unreachable", power, tbl.x)
+end
+
+print(tbl.answer, tbl.x, tbl[a], #text)
