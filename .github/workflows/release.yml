@@ -1,0 +1,57 @@
+name: Build Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+            make_cmd: make
+            bin: build/bin/lira
+            ext: .tar.gz
+          - os: windows-latest
+            name: windows-x86_64
+            make_cmd: mingw32-make
+            bin: build/bin/lira.exe
+            ext: .zip
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and Test
+        run: ${{ matrix.make_cmd }} test
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          cp ${{ matrix.bin }} README.md LIBRARY.md LICENSE dist/
+          cp -r examples scripts dist/
+          tar -czvf lira-${{ matrix.name }}.tar.gz -C dist .
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item ${{ matrix.bin }}, README.md, LIBRARY.md, LICENSE -Destination dist
+          Copy-Item -Recurse examples, scripts -Destination dist
+          Compress-Archive -Path dist/* -DestinationPath lira-${{ matrix.name }}.zip
+
+      - name: Upload to Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: lira-${{ matrix.name }}${{ matrix.ext }}
