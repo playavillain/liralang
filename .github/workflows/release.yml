@@ -16,12 +16,10 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-x86_64
-            make_cmd: make
             bin: build/bin/lira
             ext: .tar.gz
           - os: windows-latest
             name: windows-x86_64
-            make_cmd: mingw32-make
             bin: build/bin/lira.exe
             ext: .zip
 
@@ -30,8 +28,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build and Test
-        run: ${{ matrix.make_cmd }} test
+      - name: Build and Test (Linux)
+        if: runner.os == 'Linux'
+        run: make test
+
+      - name: Build and Test (Windows)
+        if: runner.os == 'Windows'
+        run: mingw32-make test SHELL=cmd.exe
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
