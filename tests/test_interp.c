@@ -1094,6 +1094,144 @@ static void test_native_paths(void) {
                  "attempt to compare number with string");
 }
 
+/* The VM and the JIT handle fields, array items, equality and constructors
+ * inline, falling back to C helpers for the unusual cases. Cover both sides of
+ * each of those branches. */
+static void test_fast_paths(void) {
+    /* Array reads and writes: in range, out of range, odd keys. */
+    expect_output(
+        "local t = {10, 20, 30}\n"
+        "local out = ''\n"
+        "for round = 1, 3 do\n"
+        "  local k = {1, 3, 0, -1, 4, 1.5, 'x', 2^53}\n"
+        "  for i = 1, #k do out = out .. tostring(t[k[i]]) .. ' ' end\n"
+        "  out = out .. '| '\n"
+        "end\n"
+        "print(out)\n"
+        "for i = 1, 6 do t[i] = i * 2 end\n"
+        "t[2.5] = 'half' t[0] = 'zero' t[10] = 'far'\n"
+        "print(#t, t[1], t[6], t[2.5], t[0], t[10], t[7])\n"
+        "t[6] = nil t[5] = nil\n"
+        "print(#t, t[5], t[4])\n"
+        "t[5] = 'back'\n"
+        "print(#t, t[5])\n",
+        "10 30 nil nil nil nil nil nil | 10 30 nil nil nil nil nil nil | "
+        "10 30 nil nil nil nil nil nil | \n"
+        "6\t2\t12\thalf\tzero\tfar\tnil\n"
+        "4\tnil\t8\n"
+        "5\tback\n");
+    /* Fields: missing, deleted, re-added, after a rehash, methods. */
+    expect_output(
+        "local p = {x = 1, y = 2}\n"
+        "local function get(o) print(o.x, o.z) end\n"
+        "for i = 1, 3 do get(p) end\n"
+        "for i = 1, 40 do p['k' .. i] = i end\n"
+        "p.x = p.x + 1\n"
+        "get(p)\n"
+        "p.x = nil\n"
+        "get(p)\n"
+        "p.x = 'again' p.z = false\n"
+        "get(p)\n"
+        "local obj = {n = 0}\n"
+        "function obj:add(v) self.n = self.n + v return self end\n"
+        "for i = 1, 50 do obj:add(i):add(1) end\n"
+        "print(obj.n, obj.add == obj.add, obj.missing)\n",
+        "1\tnil\n"
+        "1\tnil\n"
+        "1\tnil\n"
+        "2\tnil\n"
+        "nil\tnil\n"
+        "again\tfalse\n"
+        "1325\ttrue\tnil\n");
+    /* Equality between every pair of types, long strings, NaN. */
+    expect_output(
+        "local long = 'abcdefghijklmnopqrstuvwxyz0123456789'\n"
+        "local values = {1, '1', true, false, {}, long .. long, long .. "
+        "long, print, 0/0}\n"
+        "for i = 1, #values do\n"
+        "  local row = ''\n"
+        "  for j = 1, #values do\n"
+        "    local a, b = values[i], values[j]\n"
+        "    if a == b then row = row .. 'y' else row = row .. '.' end\n"
+        "    if a ~= b then row = row .. '.' else row = row .. 'y' end\n"
+        "  end\n"
+        "  print(row, values[i] == nil, values[i] ~= false)\n"
+        "end\n"
+        "local n = 0/0\n"
+        "local hits = 0\n"
+        "while n < 1 do hits = 1 end\n"
+        "if n >= n then hits = 2 end\n"
+        "if n ~= n then hits = hits + 10 end\n"
+        "print(hits)\n",
+        "yy................\tfalse\ttrue\n"
+        "..yy..............\tfalse\ttrue\n"
+        "....yy............\tfalse\ttrue\n"
+        "......yy..........\tfalse\tfalse\n"
+        "........yy........\tfalse\ttrue\n"
+        "..........yyyy....\tfalse\ttrue\n"
+        "..........yyyy....\tfalse\ttrue\n"
+        "..............yy..\tfalse\ttrue\n"
+        "..................\tfalse\ttrue\n"
+        "10\n");
+    /* Number formatting in concatenation and tostring. */
+    expect_output(
+        "local v = {0, -0.0, 7, -7, 2^31, 99999999999999, -99999999999999, "
+        "100000000000000,\n"
+        "           -100000000000000, 2^53, 0.5, -1.25, 1e100, 1/0, -1/0}\n"
+        "for i = 1, #v do print('<' .. v[i] .. '>', tostring(v[i])) end\n",
+        "<0>\t0\n"
+        "<-0>\t-0\n"
+        "<7>\t7\n"
+        "<-7>\t-7\n"
+        "<2147483648>\t2147483648\n"
+        "<99999999999999>\t99999999999999\n"
+        "<-99999999999999>\t-99999999999999\n"
+        "<1e+14>\t1e+14\n"
+        "<-1e+14>\t-1e+14\n"
+        "<9.007199254741e+15>\t9.007199254741e+15\n"
+        "<0.5>\t0.5\n"
+        "<-1.25>\t-1.25\n"
+        "<1e+100>\t1e+100\n"
+        "<inf>\tinf\n"
+        "<-inf>\t-inf\n");
+    expect_error("local t for i = 1, 3 do local x = t[i] end", 1, 36,
+                 "attempt to index a nil value");
+    expect_error("local t = {} for i = 1, 3 do t[nil] = i end", 1, 31,
+                 "table index is nil");
+    expect_error("local t = {} for i = 1, 3 do t[0/0] = i end", 1, 31,
+                 "table index is NaN");
+    expect_error("local t = {} local x for i = 1, 3 do x = t.a.b end", 1, 45,
+                 "attempt to index a nil value");
+    expect_error("local n = 5 for i = 1, 3 do n.f = i end", 1, 30,
+                 "attempt to index a number value");
+    expect_error("local t = {} for i = 1, 3 do t:nope() end", 1, 31,
+                 "attempt to call a nil value");
+    expect_error("local n = 5 for i = 1, 3 do n[i] = i end", 1, 30,
+                 "attempt to index a number value");
+    if (test_mode == LIRA_EXEC_TREE) {
+        return;
+    }
+    /* Constructors with holes and multiple values. */
+    expect_output(
+        "local function three() return 1, nil, 3 end\n"
+        "for i = 1, 3 do\n"
+        "  local a = {nil, 2, nil}\n"
+        "  local b = {three()}\n"
+        "  local c = {three(), three()}\n"
+        "  local d = {x = i, {i, i + 1}, y = {z = 'w'}}\n"
+        "  print(#a, a[2], #b, b[3], #c, c[2], d.x, d[1][2], d.y.z)\n"
+        "end\n",
+        "0\t2\t1\t3\t2\t1\t1\t2\tw\n"
+        "0\t2\t1\t3\t2\t1\t2\t3\tw\n"
+        "0\t2\t1\t3\t2\t1\t3\t4\tw\n");
+    /* Generic for over a mixed table. */
+    expect_output(
+        "local seen = 0\n"
+        "for k, v in pairs({4, 5, 6, a = 7}) do seen = seen + v end\n"
+        "print(seen)\n",
+        "22\n");
+}
+
 /* Guards against the JIT silently never being used. */
 static void test_jit_compiles_hot_code(void) {
     LiraArena arena;
@@ -1399,6 +1537,7 @@ int main(void) {
         test_scope_exits_and_temporaries();
         test_closure_survives_error();
         test_native_paths();
+        test_fast_paths();
         test_language_additions();
         test_os_realtime();
         test_buffer();

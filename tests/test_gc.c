@@ -539,11 +539,40 @@ static void test_gc_closures_and_calls(void) {
     fixture_free(&f);
 }
 
+/* A table that keeps gaining and losing string keys must not keep growing:
+ * a rehash is sized by the live keys, not by every key ever stored. */
+static void test_gc_table_churn(void) {
+    InterpFixture f;
+    LiraInterpreter *interp;
+
+    if (!fixture_init(&f)) {
+        CHECK(0);
+        return;
+    }
+    interp = f.interp;
+
+    RUN_OK(&f,
+           "kept = {}\n"
+           "kept['a' .. 'b'] = 'stays'\n"
+           "for i = 1, 20000 do\n"
+           "  kept['k' .. i] = i\n"
+           "  kept['k' .. i] = nil\n"
+           "end\n");
+    lira_interp_collect_garbage(interp);
+    CHECK(lira_interp_gc_bytes(interp) < (size_t)64u * 1024u);
+
+    /* A string built again after collections is still the same key. */
+    RUN_OK(&f, "assert(kept['a' .. 'b'] == 'stays' and kept.ab == 'stays')\n");
+
+    fixture_free(&f);
+}
+
 int main(void) {
     test_direct_table_api();
     test_direct_gc_and_marking();
     test_gc_collects_garbage();
     test_gc_cycles_and_globals();
     test_gc_closures_and_calls();
+    test_gc_table_churn();
     return test_summary("test_gc");
 }
