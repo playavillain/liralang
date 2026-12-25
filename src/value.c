@@ -1,5 +1,6 @@
 #include "value.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -114,6 +115,26 @@ static int finish_formatted(char *buffer, size_t buffer_size, int written,
     return 1;
 }
 
+/* Writes at most 15 characters and a '\0'. */
+static size_t format_integer(char *buffer, long long number) {
+    char digits[24];
+    size_t count = 0, length = 0;
+    unsigned long long rest = number < 0 ? 0ull - (unsigned long long)number
+                                         : (unsigned long long)number;
+    do {
+        digits[count++] = (char)('0' + (int)(rest % 10u));
+        rest /= 10u;
+    } while (rest != 0u);
+    if (number < 0) {
+        buffer[length++] = '-';
+    }
+    while (count > 0u) {
+        buffer[length++] = digits[--count];
+    }
+    buffer[length] = '\0';
+    return length;
+}
+
 int lira_value_format(const LiraValue *value, char *buffer, size_t buffer_size,
                       const char **out_data, size_t *out_length) {
     const char *name;
@@ -137,6 +158,17 @@ int lira_value_format(const LiraValue *value, char *buffer, size_t buffer_size,
         case LIRA_VAL_NUMBER:
             if (!buffer || buffer_size == 0) {
                 return 0;
+            }
+            /* "%.14g" writes integers below 1e14 as plain digits: do that
+             * without printf, which dominates building keys like "id" .. n. */
+            if (value->as.number > -1e14 && value->as.number < 1e14 &&
+                value->as.number == (double)(long long)value->as.number &&
+                !(value->as.number == 0.0 && signbit(value->as.number)) &&
+                buffer_size >= 16u) {
+                *out_length =
+                    format_integer(buffer, (long long)value->as.number);
+                *out_data = buffer;
+                return 1;
             }
             return finish_formatted(buffer, buffer_size,
                                     snprintf(buffer, buffer_size, "%.14g",

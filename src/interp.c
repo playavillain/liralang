@@ -600,16 +600,8 @@ static int concat_bytes(LiraValue value, char buffer[64], const char **data,
         *length = value.as.string->length;
         return 1;
     }
-    if (value.type == LIRA_VAL_NUMBER) {
-        int written = snprintf(buffer, 64u, "%.14g", value.as.number);
-        if (written < 0) {
-            return 0;
-        }
-        *data = buffer;
-        *length = (size_t)written < 64u ? (size_t)written : 63u;
-        return 1;
-    }
-    return 0;
+    return value.type == LIRA_VAL_NUMBER &&
+           lira_value_format(&value, buffer, 64u, data, length);
 }
 
 int lira_op_concat(LiraInterpreter *interp, LiraValue left,
