@@ -1,0 +1,7 @@
+-- short-lived records with named fields
+local sum = 0
+for i = 1, 500000 do
+  local v = { x = i, y = i * 2, z = 0 }
+  sum = sum + v.x + v.y + v.z
+end
+print(sum)

@@ -1,0 +1,7 @@
+-- reading and writing the fields of one table
+local p = { x = 0, y = 0, vx = 1, vy = 2 }
+for i = 1, 3000000 do
+  p.x = p.x + p.vx
+  p.y = p.y + p.vy
+end
+print(p.x, p.y)

@@ -1,0 +1,12 @@
+-- method calls on small objects
+local Vec = {}
+function Vec:add(x, y)
+  self.x = self.x + x
+  self.y = self.y + y
+end
+local list = {}
+for i = 1, 100 do list[i] = { x = 0, y = 0, add = Vec.add } end
+for round = 1, 10000 do
+  for i = 1, #list do list[i]:add(1, 2) end
+end
+print(list[1].x, list[100].y)
