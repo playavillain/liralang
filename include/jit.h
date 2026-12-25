@@ -14,7 +14,12 @@
 /* A prototype is compiled after this many calls plus loop iterations. */
 #define LIRA_JIT_THRESHOLD 100u
 
-typedef struct LiraJit LiraJit;
+typedef struct LiraJit {
+    unsigned char *memory;
+    size_t size;
+    size_t *entry; /* code offset per instruction, 0 = not enterable */
+    size_t count;
+} LiraJit;
 
 /* 1 when this build can generate native code. */
 int lira_jit_available(void);
@@ -22,7 +27,9 @@ int lira_jit_available(void);
  * keeps interpreting it. */
 LiraJit *lira_jit_compile(const LiraProto *proto);
 /* 1 when native code can be entered at instruction `at`. */
-int lira_jit_can_enter(const LiraJit *jit, size_t at);
+LIRA_INLINE int lira_jit_can_enter(const LiraJit *jit, size_t at) {
+    return jit->entry[at] != 0;
+}
 /* Runs from `at` and returns the index of the instruction the interpreter
  * must execute next. */
 size_t lira_jit_run(const LiraJit *jit, LiraInterpreter *vm,

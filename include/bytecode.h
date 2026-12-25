@@ -32,7 +32,7 @@ typedef enum {
     OP_GETGLOBAL,
     OP_SETGLOBAL,
     OP_CLOSE,        /* close upvalues and drop everything from slot a */
-    OP_NEWTABLE,
+    OP_NEWTABLE,     /* push {} with room for b items and c other keys */
     OP_SETARRAY,     /* table value -> table; key is a */
     OP_SETNAMED,     /* table value -> table; key is constants[a] */
     OP_SETPAIR,      /* table key value -> table */

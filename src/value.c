@@ -6,27 +6,6 @@
 #include "ffi.h"
 #include "object.h"
 
-LiraValue lira_value_nil(void) {
-    LiraValue value;
-    value.type = LIRA_VAL_NIL;
-    value.as.number = 0.0;
-    return value;
-}
-
-LiraValue lira_value_bool(int boolean) {
-    LiraValue value;
-    value.type = LIRA_VAL_BOOL;
-    value.as.boolean = boolean ? 1 : 0;
-    return value;
-}
-
-LiraValue lira_value_number(double number) {
-    LiraValue value;
-    value.type = LIRA_VAL_NUMBER;
-    value.as.number = number;
-    return value;
-}
-
 LiraValue lira_value_string(LiraString *string) {
     LiraValue value;
     if (!string) {

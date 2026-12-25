@@ -385,7 +385,17 @@ static void compile_binary(FuncState *fs, const LiraExpr *expr) {
 static void compile_table(FuncState *fs, const LiraExpr *expr) {
     const LiraTableField *field;
     size_t array_index = 0;
-    emit(fs, OP_NEWTABLE, 0, 1, expr->loc);
+    size_t narray = 0, nhash = 0;
+    size_t create = emit(fs, OP_NEWTABLE, 0, 1, expr->loc);
+    for (field = expr->as.table_fields; field; field = field->next) {
+        if (field->kind == LIRA_FIELD_NAMED) {
+            nhash += nhash < 0xFFFFu;
+        } else if (field->kind == LIRA_FIELD_ARRAY &&
+                   (field->next || !is_multi(field->value))) {
+            narray += narray < 0xFFFFu;
+        }
+    }
+    set_bc(fs, create, narray, nhash); /* room to reserve */
     for (field = expr->as.table_fields; field; field = field->next) {
         if (field->kind == LIRA_FIELD_ARRAY && !field->next &&
             is_multi(field->value)) {

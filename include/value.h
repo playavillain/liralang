@@ -61,9 +61,25 @@ struct LiraValue {
     } as;
 };
 
-LiraValue lira_value_nil(void);
-LiraValue lira_value_bool(int boolean);
-LiraValue lira_value_number(double number);
+LIRA_INLINE LiraValue lira_value_nil(void) {
+    LiraValue value;
+    value.type = LIRA_VAL_NIL;
+    value.as.number = 0.0;
+    return value;
+}
+LIRA_INLINE LiraValue lira_value_bool(int boolean) {
+    LiraValue value;
+    value.type = LIRA_VAL_BOOL;
+    value.as.number = 0.0;
+    value.as.boolean = boolean ? 1 : 0;
+    return value;
+}
+LIRA_INLINE LiraValue lira_value_number(double number) {
+    LiraValue value;
+    value.type = LIRA_VAL_NUMBER;
+    value.as.number = number;
+    return value;
+}
 /* nil when `string` is NULL. */
 LiraValue lira_value_string(LiraString *string);
 LiraValue lira_value_table(LiraTable *table);

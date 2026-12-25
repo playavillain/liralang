@@ -149,4 +149,46 @@ LIRA_INLINE LiraValue *lira_table_field(const LiraTable *table,
     }
 }
 
+/* table[key] for a string key, nil when absent. */
+LIRA_INLINE LiraValue lira_table_read_field(const LiraTable *table,
+                                            LiraValue key) {
+    LiraValue value;
+    if (key.as.string->interned) {
+        const LiraValue *slot = lira_table_field(table, key.as.string);
+        return slot ? *slot : lira_value_nil();
+    }
+    return lira_table_get(table, key, &value) ? value : lira_value_nil();
+}
+
+/* The element of the array part that `key` names, or NULL. */
+LIRA_INLINE LiraValue *lira_table_item(const LiraTable *table, LiraValue key) {
+    double d;
+    size_t index;
+    if (key.type != LIRA_VAL_NUMBER) {
+        return NULL;
+    }
+    d = key.as.number;
+    if (!(d >= 1.0 && d <= (double)table->array_len)) {
+        return NULL;
+    }
+    index = (size_t)d;
+    return (double)index == d ? &table->array[index - 1u] : NULL;
+}
+
+/* Overwrites an existing string field with a non-nil value: never allocates.
+ * Returns 0 when the general path is needed. */
+LIRA_INLINE int lira_table_update_field(LiraTable *table, LiraValue key,
+                                        LiraValue value) {
+    LiraValue *slot;
+    if (!key.as.string->interned || value.type == LIRA_VAL_NIL) {
+        return 0;
+    }
+    slot = lira_table_field(table, key.as.string);
+    if (!slot) {
+        return 0;
+    }
+    *slot = value;
+    return 1;
+}
+
 #endif

@@ -41,13 +41,6 @@ typedef struct {
 typedef uint64_t (*JitEnter)(LiraValue *slots, JitContext *ctx,
                              const void *target);
 
-struct LiraJit {
-    unsigned char *memory;
-    size_t size;
-    size_t *entry; /* code offset per instruction, 0 = not enterable */
-    size_t count;
-};
-
 /* ---- helpers called from native code (none of them may allocate) --------- */
 
 static double helper_mod(double a, double b) { return lira_mod(a, b); }
@@ -794,10 +787,6 @@ LiraJit *lira_jit_compile(const LiraProto *p) {
     return jit;
 }
 
-int lira_jit_can_enter(const LiraJit *jit, size_t at) {
-    return jit->entry[at] != 0;
-}
-
 size_t lira_jit_run(const LiraJit *jit, LiraInterpreter *vm,
                     LiraClosure *closure, LiraValue *slots, size_t at) {
     JitContext ctx;
@@ -838,11 +827,6 @@ int lira_jit_available(void) { return 0; }
 LiraJit *lira_jit_compile(const LiraProto *proto) {
     (void)proto;
     return NULL;
-}
-int lira_jit_can_enter(const LiraJit *jit, size_t at) {
-    (void)jit;
-    (void)at;
-    return 0;
 }
 size_t lira_jit_run(const LiraJit *jit, LiraInterpreter *vm,
                     LiraClosure *closure, LiraValue *slots, size_t at) {
