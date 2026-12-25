@@ -56,7 +56,11 @@ static uint32_t value_hash(LiraValue key) {
         }
         case LIRA_VAL_STRING:
             if (key.as.string.owner) {
-                return key.as.string.owner->hash;
+                LiraString *owner = key.as.string.owner;
+                if (owner->hash == 0) {
+                    owner->hash = hash_bytes(owner->data, owner->length);
+                }
+                return owner->hash;
             }
             return hash_bytes(key.as.string.data, key.as.string.length);
         case LIRA_VAL_TABLE:
@@ -107,7 +111,7 @@ LiraString *lira_string_new(LiraGCState *gc, const char *data, size_t length) {
     }
     string->data[length] = '\0';
     string->length = length;
-    string->hash = hash_bytes(string->data, length);
+    string->hash = 0; /* computed on first use as a table key */
     gc_account(gc, &string->gc, 0, length + 1u);
     return string;
 }
@@ -419,8 +423,17 @@ static int table_hash_set(LiraGCState *gc, LiraTable *table, LiraValue key,
     uint32_t hash;
     LiraTableEntry *found;
     if (key.type == LIRA_VAL_STRING && key.as.string.owner == NULL) {
-        LiraString *owned = lira_string_new(gc, key.as.string.data,
-                                            key.as.string.length);
+        LiraString *owned;
+        /* Overwriting an existing field must not allocate a new key. */
+        if (value.type != LIRA_VAL_NIL) {
+            found = hash_find(table, key, value_hash(key));
+            if (found) {
+                found->value = value;
+                return 1;
+            }
+        }
+        owned = lira_string_new(gc, key.as.string.data,
+                                key.as.string.length);
         if (!owned) {
             return 0;
         }
