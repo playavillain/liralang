@@ -39,7 +39,9 @@ static double run(const char *source, LiraExecMode mode, int jit, FILE *out) {
 }
 
 int main(void) {
-    static const char *const names[] = {"fib", "primes", "loop", "tables"};
+    static const char *const names[] = {"fib",    "primes",  "loop",
+                                        "tables", "fields",  "methods",
+                                        "calls",  "records", "strings"};
     size_t n;
     printf("%-8s %9s %9s %9s %11s\n", "script", "tree, s", "vm, s", "jit, s",
            "jit vs vm");
