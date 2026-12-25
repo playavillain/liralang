@@ -111,7 +111,7 @@ static int new_string(LiraInterpreter *vm, LiraValue *slot, const char *data,
         OOM();
         return 0;
     }
-    *slot = lira_value_owned_string(s);
+    *slot = lira_value_string(s);
     return 1;
 }
 
@@ -303,7 +303,7 @@ FN(b_type) {
     name = args[0].type == LIRA_VAL_NATIVE
                ? "function"
                : lira_value_type_name(args[0].type);
-    return ret(args, lira_value_string(name, strlen(name)));
+    return ret_string(vm, args, name, strlen(name));
 }
 
 FN(b_tostring) {
@@ -347,8 +347,8 @@ FN(b_tonumber) {
     if (!(base >= 2 && base <= 36)) {
         return lira_throw(vm, "bad argument #2 to 'tonumber' (base out of range)");
     }
-    s = args[0].as.string.data;
-    end = s + args[0].as.string.length;
+    s = args[0].as.string->data;
+    end = s + args[0].as.string->length;
     while (s < end && isspace((unsigned char)*s)) s++;
     while (end > s && isspace((unsigned char)end[-1])) end--;
     if (s == end) {
@@ -394,10 +394,10 @@ static int raise_value(LiraInterpreter *vm, LiraValue value) {
     vm->has_err_value = 1;
     if (value.type == LIRA_VAL_STRING) {
         return lira_throw(vm, "%.*s",
-                          (int)(value.as.string.length < 200
-                                    ? value.as.string.length
+                          (int)(value.as.string->length < 200
+                                    ? value.as.string->length
                                     : 200),
-                          value.as.string.data);
+                          value.as.string->data);
     }
     if (value.type == LIRA_VAL_NUMBER) {
         return lira_throw(vm, "%.14g", value.as.number);
@@ -453,8 +453,8 @@ FN(b_pcall) {
             add(&b, where, strlen(where));
         }
         if (vm->has_err_value) {
-            add(&b, vm->err_value.as.string.data,
-                vm->err_value.as.string.length);
+            add(&b, vm->err_value.as.string->data,
+                vm->err_value.as.string->length);
         } else {
             add(&b, vm->error->message, strlen(vm->error->message));
         }
@@ -473,8 +473,8 @@ FN(b_pcall) {
 FN(b_select) {
     int n;
     WANT_ANY(0, "select");
-    if (args[0].type == LIRA_VAL_STRING && args[0].as.string.length == 1 &&
-        args[0].as.string.data[0] == '#') {
+    if (args[0].type == LIRA_VAL_STRING && args[0].as.string->length == 1 &&
+        args[0].as.string->data[0] == '#') {
         return ret(args, lira_value_number(argc - 1));
     }
     WANT_NUMBER(0, "select");
@@ -731,8 +731,8 @@ FN(m_randomseed) {
 
 /* ---- strings ------------------------------------------------------------- */
 
-#define SDATA(i) (args[i].as.string.data)
-#define SLEN(i) (args[i].as.string.length)
+#define SDATA(i) (args[i].as.string->data)
+#define SLEN(i) (args[i].as.string->length)
 
 /* Lua-style position: negative counts from the end. */
 static long position(double d, size_t length) {
@@ -1193,8 +1193,7 @@ FN(t_pack) {
     for (i = 0; i < argc; i++) {
         if (!set_index(vm, t, (size_t)i + 1u, args[i])) return -1;
     }
-    if (!lira_table_set(&vm->gc, t, lira_value_string("n", 1),
-                        lira_value_number(argc))) {
+    if (!lira_table_set_str(&vm->gc, t, "n", 1, lira_value_number(argc))) {
         return OOM();
     }
     return ret(args, lira_value_table(t));
@@ -1507,7 +1506,7 @@ static int file_error(LiraInterpreter *vm, LiraValue *args,
 }
 
 static int path_ok(const LiraValue *v) {
-    return strlen(v->as.string.data) == v->as.string.length;
+    return strlen(v->as.string->data) == v->as.string->length;
 }
 
 FN(f_read) {
@@ -1692,7 +1691,7 @@ static int circular(LiraInterpreter *vm, const char *name) {
 
 /* Compiles and runs the module once; leaves its value at vm->stack[*at]. */
 static int load_module(LiraInterpreter *vm, LiraValue key, size_t *at) {
-    const char *name = key.as.string.data;
+    const char *name = key.as.string->data;
     char relative[PATH_MAX_LIRA];
     char local[PATH_MAX_LIRA * 2];
     const char *path = relative;
@@ -1846,8 +1845,9 @@ static const LiraNative FILES[] = {
 
 int lira_lib_set(LiraInterpreter *vm, LiraTable *t, const char *name,
                  LiraValue value) {
-    return lira_table_set(&vm->gc, t, lira_value_string(name, strlen(name)),
-                          value);
+    LiraString *key = lira_string_fixed(&vm->gc, name, strlen(name));
+    return key &&
+           lira_table_set(&vm->gc, t, lira_value_string(key), value);
 }
 
 /* Creates the global table `name` holding `functions`. */

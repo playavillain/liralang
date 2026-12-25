@@ -27,31 +27,13 @@ LiraValue lira_value_number(double number) {
     return value;
 }
 
-LiraValue lira_value_string(const char *data, size_t length) {
+LiraValue lira_value_string(LiraString *string) {
     LiraValue value;
-    value.type = LIRA_VAL_STRING;
-    if (!data) {
-        data = "";
-        length = 0;
-    }
-    value.as.string.data = data;
-    value.as.string.length = length;
-    value.as.string.owner = NULL;
-    return value;
-}
-
-LiraValue lira_value_owned_string(LiraString *string) {
-    LiraValue value;
-    value.type = LIRA_VAL_STRING;
     if (!string) {
-        value.as.string.data = "";
-        value.as.string.length = 0;
-        value.as.string.owner = NULL;
-    } else {
-        value.as.string.data = string->data;
-        value.as.string.length = string->length;
-        value.as.string.owner = string;
+        return lira_value_nil();
     }
+    value.type = LIRA_VAL_STRING;
+    value.as.string = string;
     return value;
 }
 
@@ -121,25 +103,6 @@ const char *lira_value_type_name(LiraValueType type) {
     return "unknown";
 }
 
-int lira_value_is_truthy(LiraValue value) {
-    switch (value.type) {
-        case LIRA_VAL_NIL: return 0;
-        case LIRA_VAL_BOOL: return value.as.boolean != 0;
-        default: return 1;
-    }
-}
-
-static int strings_equal(const LiraValue *left, const LiraValue *right) {
-    if (left->as.string.length != right->as.string.length) {
-        return 0;
-    }
-    if (left->as.string.length == 0) {
-        return 1;
-    }
-    return memcmp(left->as.string.data, right->as.string.data,
-                  left->as.string.length) == 0;
-}
-
 int lira_value_equal(LiraValue left, LiraValue right) {
     if (left.type != right.type) {
         return 0;
@@ -148,7 +111,8 @@ int lira_value_equal(LiraValue left, LiraValue right) {
         case LIRA_VAL_NIL: return 1;
         case LIRA_VAL_BOOL: return left.as.boolean == right.as.boolean;
         case LIRA_VAL_NUMBER: return left.as.number == right.as.number;
-        case LIRA_VAL_STRING: return strings_equal(&left, &right);
+        case LIRA_VAL_STRING:
+            return lira_string_equal(left.as.string, right.as.string);
         case LIRA_VAL_TABLE: return left.as.table == right.as.table;
         case LIRA_VAL_CLOSURE: return left.as.closure == right.as.closure;
         case LIRA_VAL_NATIVE: return left.as.native == right.as.native;
@@ -200,8 +164,8 @@ int lira_value_format(const LiraValue *value, char *buffer, size_t buffer_size,
                                              value->as.number),
                                     out_data, out_length);
         case LIRA_VAL_STRING:
-            *out_data = value->as.string.data ? value->as.string.data : "";
-            *out_length = value->as.string.length;
+            *out_data = value->as.string->data;
+            *out_length = value->as.string->length;
             return 1;
         case LIRA_VAL_TABLE:
             if (!buffer || buffer_size == 0) {

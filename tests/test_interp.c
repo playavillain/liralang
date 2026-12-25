@@ -5,6 +5,7 @@
 #include "arena.h"
 #include "interp.h"
 #include "jit.h"
+#include "object.h"
 #include "parser.h"
 #include "test_util.h"
 #include "value.h"
@@ -153,15 +154,27 @@ static void check_format(LiraValue value, const char *expected,
           memcmp(data, expected, expected_length) == 0);
 }
 
+static LiraValue S(LiraGCState *gc, const char *data, size_t length) {
+    return lira_value_string(lira_string_new(gc, data, length));
+}
+
 static void test_value_api(void) {
+    LiraGCState gc;
     LiraValue nil = lira_value_nil();
     LiraValue zero = lira_value_number(0.0);
     LiraValue nan_value;
-    LiraValue str_a = lira_value_string("a\0b", 3);
-    LiraValue str_a2 = lira_value_string("a\0b", 3);
-    LiraValue str_c = lira_value_string("a\0c", 3);
-    LiraValue empty = lira_value_string("", 0);
+    LiraValue str_a, str_a2, str_c, empty, long_a, long_b;
+    char long_text[LIRA_SHORT_STRING + 20u];
     double zero_double = 0.0;
+
+    lira_gc_init(&gc, NULL, NULL);
+    str_a = S(&gc, "a\0b", 3);
+    str_a2 = S(&gc, "a\0b", 3);
+    str_c = S(&gc, "a\0c", 3);
+    empty = S(&gc, "", 0);
+    memset(long_text, 'x', sizeof long_text);
+    long_a = S(&gc, long_text, sizeof long_text);
+    long_b = S(&gc, long_text, sizeof long_text);
 
     CHECK(nil.type == LIRA_VAL_NIL);
     CHECK(!lira_value_is_truthy(nil));
@@ -183,10 +196,13 @@ static void test_value_api(void) {
     CHECK(lira_value_equal(lira_value_bool(1), lira_value_bool(2)));
     CHECK(!lira_value_equal(lira_value_bool(1), zero));
     CHECK(lira_value_equal(zero, lira_value_number(-0.0)));
+    CHECK(str_a.as.string == str_a2.as.string);
+    CHECK(long_a.as.string != long_b.as.string);
+    CHECK(lira_value_equal(long_a, long_b));
     CHECK(lira_value_equal(str_a, str_a2));
     CHECK(!lira_value_equal(str_a, str_c));
-    CHECK(!lira_value_equal(str_a, lira_value_string("a", 1)));
-    CHECK(lira_value_equal(empty, lira_value_string(NULL, 0)));
+    CHECK(!lira_value_equal(str_a, S(&gc, "a", 1)));
+    CHECK(lira_value_equal(empty, S(&gc, NULL, 0)));
     nan_value = lira_value_number(zero_double / zero_double);
     CHECK(!lira_value_equal(nan_value, nan_value));
 
@@ -196,6 +212,7 @@ static void test_value_api(void) {
     check_format(lira_value_number(42.0), "42", 2);
     check_format(lira_value_number(-0.5), "-0.5", 4);
     check_format(str_a, "a\0b", 3);
+    lira_gc_free_all(&gc);
 }
 
 static void test_print_and_numbers(void) {

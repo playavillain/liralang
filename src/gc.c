@@ -18,6 +18,9 @@ void lira_gc_init(LiraGCState *gc, LiraGCMarkFn mark, void *mark_ctx) {
     gc->gray = NULL;
     gc->gray_count = 0;
     gc->gray_capacity = 0;
+    gc->strings = NULL;
+    gc->string_buckets = 0;
+    gc->string_count = 0;
 }
 
 static int gray_grow(LiraGCState *gc) {
@@ -115,10 +118,8 @@ void lira_gc_mark_object(LiraGCState *gc, LiraGC *object) {
 
 void lira_gc_mark_value(LiraGCState *gc, LiraValue value) {
     switch (value.type) {
-        case LIRA_VAL_STRING:
-            if (value.as.string.owner) {
-                lira_gc_mark_object(gc, &value.as.string.owner->gc);
-            }
+        case LIRA_VAL_STRING: /* no children to scan */
+            value.as.string->gc.marked = 1;
             break;
         case LIRA_VAL_TABLE:
             if (value.as.table) {
@@ -154,7 +155,6 @@ static void gc_drain_gray(LiraGCState *gc) {
 static void gc_destroy_object(LiraGC *object) {
     switch ((LiraGCKind)object->kind) {
         case LIRA_GC_STRING:
-            free(((LiraString *)object)->data);
             break;
         case LIRA_GC_TABLE: {
             LiraTable *table = (LiraTable *)object;
@@ -182,6 +182,23 @@ static void gc_destroy_object(LiraGC *object) {
     free(object);
 }
 
+/* Drops dead strings from the intern buckets before they are freed. */
+static void gc_sweep_interned(LiraGCState *gc) {
+    size_t i;
+    for (i = 0; i < gc->string_buckets; i++) {
+        LiraString **link = &gc->strings[i];
+        while (*link) {
+            LiraString *string = *link;
+            if (string->gc.marked || string->gc.fixed) {
+                link = &string->chain;
+            } else {
+                *link = string->chain;
+                gc->string_count--;
+            }
+        }
+    }
+}
+
 void lira_gc_collect(LiraGCState *gc) {
     LiraGC **link;
     if (!gc || gc->collecting) {
@@ -193,10 +210,11 @@ void lira_gc_collect(LiraGCState *gc) {
         gc->mark(gc->mark_ctx);
     }
     gc_drain_gray(gc);
+    gc_sweep_interned(gc);
     link = &gc->objects;
     while (*link) {
         LiraGC *object = *link;
-        if (object->marked) {
+        if (object->marked || object->fixed) {
             object->marked = 0;
             link = &object->next;
         } else {
@@ -235,6 +253,7 @@ LiraGC *lira_gc_alloc(LiraGCState *gc, size_t size, LiraGCKind kind) {
     object->size = size;
     object->kind = (unsigned char)kind;
     object->marked = 0;
+    object->fixed = 0;
     gc->objects = object;
     gc->bytes += size;
     gc->object_count++;
@@ -253,6 +272,10 @@ void lira_gc_free_all(LiraGCState *gc) {
         object = next;
     }
     free(gc->gray);
+    free(gc->strings);
+    gc->strings = NULL;
+    gc->string_buckets = 0;
+    gc->string_count = 0;
     gc->objects = NULL;
     gc->gray = NULL;
     gc->gray_count = 0;

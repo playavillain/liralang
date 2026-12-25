@@ -39,6 +39,13 @@ static uint32_t hash_mix(uint64_t bits) {
     return hash;
 }
 
+static uint32_t string_hash(LiraString *string) {
+    if (string->hash == 0) {
+        string->hash = hash_bytes(string->data, string->length);
+    }
+    return string->hash;
+}
+
 static uint32_t value_hash(LiraValue key) {
     switch (key.type) {
         case LIRA_VAL_NIL:
@@ -55,14 +62,7 @@ static uint32_t value_hash(LiraValue key) {
             return hash_mix(bits);
         }
         case LIRA_VAL_STRING:
-            if (key.as.string.owner) {
-                LiraString *owner = key.as.string.owner;
-                if (owner->hash == 0) {
-                    owner->hash = hash_bytes(owner->data, owner->length);
-                }
-                return owner->hash;
-            }
-            return hash_bytes(key.as.string.data, key.as.string.length);
+            return string_hash(key.as.string);
         case LIRA_VAL_TABLE:
             return hash_mix((uint64_t)(uintptr_t)key.as.table);
         case LIRA_VAL_CLOSURE:
@@ -85,35 +85,108 @@ static uint32_t value_hash(LiraValue key) {
 /* Object constructors                                                       */
 /* ------------------------------------------------------------------------- */
 
-LiraString *lira_string_new(LiraGCState *gc, const char *data, size_t length) {
-    LiraString *string;
-    if (!data) {
-        length = 0;
+static int intern_grow(LiraGCState *gc) {
+    size_t next = gc->string_buckets ? gc->string_buckets * 2u : 128u;
+    LiraString **fresh = (LiraString **)calloc(next, sizeof *fresh);
+    size_t i;
+    if (!fresh) {
+        return 0;
     }
-    if (length == (size_t)-1) {
+    for (i = 0; i < gc->string_buckets; i++) {
+        LiraString *string = gc->strings[i];
+        while (string) {
+            LiraString *chain = string->chain;
+            size_t at = (size_t)string->hash & (next - 1u);
+            string->chain = fresh[at];
+            fresh[at] = string;
+            string = chain;
+        }
+    }
+    free(gc->strings);
+    gc->strings = fresh;
+    gc->string_buckets = next;
+    return 1;
+}
+
+/* A new object with uninitialized bytes, not yet interned. */
+static LiraString *string_object(LiraGCState *gc, size_t length) {
+    LiraString *string;
+    if (length > (size_t)-1 - sizeof(LiraString) - 1u) {
         return NULL;
     }
-    string = (LiraString *)lira_gc_alloc(gc, sizeof(LiraString), LIRA_GC_STRING);
+    string = (LiraString *)lira_gc_alloc(
+        gc, sizeof(LiraString) + length + 1u, LIRA_GC_STRING);
     if (!string) {
         return NULL;
     }
-    /* Initialize every field before the next allocation so that the GC can
-     * always destroy the object safely even if allocating `data` fails. */
-    string->length = 0;
     string->hash = 0;
-    string->data = NULL;
-    string->data = (char *)malloc(length + 1u);
-    if (!string->data) {
+    string->interned = 0;
+    string->chain = NULL;
+    string->length = length;
+    string->data[length] = '\0';
+    return string;
+}
+
+LiraString *lira_string_new(LiraGCState *gc, const char *data, size_t length) {
+    LiraString *string;
+    uint32_t hash = 0;
+    size_t at;
+    if (!data) {
+        data = "";
+        length = 0;
+    }
+    if (length <= LIRA_SHORT_STRING) {
+        hash = hash_bytes(data, length);
+        if (gc->string_buckets) {
+            at = (size_t)hash & (gc->string_buckets - 1u);
+            for (string = gc->strings[at]; string; string = string->chain) {
+                if (string->hash == hash && string->length == length &&
+                    memcmp(string->data, data, length) == 0) {
+                    return string;
+                }
+            }
+        }
+        if (gc->string_count >= gc->string_buckets && !intern_grow(gc)) {
+            return NULL;
+        }
+    }
+    string = string_object(gc, length);
+    if (!string) {
         return NULL;
     }
     if (length > 0) {
         memcpy(string->data, data, length);
     }
-    string->data[length] = '\0';
-    string->length = length;
-    string->hash = 0; /* computed on first use as a table key */
-    gc_account(gc, &string->gc, 0, length + 1u);
+    if (length <= LIRA_SHORT_STRING) {
+        /* The bucket is chosen now: allocating may have collected. */
+        at = (size_t)hash & (gc->string_buckets - 1u);
+        string->hash = hash;
+        string->interned = 1;
+        string->chain = gc->strings[at];
+        gc->strings[at] = string;
+        gc->string_count++;
+    }
     return string;
+}
+
+LiraString *lira_string_fixed(LiraGCState *gc, const char *data,
+                              size_t length) {
+    int collecting = gc->collecting;
+    LiraString *string;
+    gc->collecting = 1;
+    string = lira_string_new(gc, data, length);
+    gc->collecting = collecting;
+    if (string && !string->gc.fixed) {
+        /* Permanent strings are not part of the collected heap. */
+        string->gc.fixed = 1;
+        gc->bytes -= string->gc.size;
+        gc->object_count--;
+    }
+    return string;
+}
+
+LiraString *lira_string_alloc(LiraGCState *gc, size_t length) {
+    return length > LIRA_SHORT_STRING ? string_object(gc, length) : NULL;
 }
 
 LiraTable *lira_table_new(LiraGCState *gc) {
@@ -418,27 +491,50 @@ int lira_table_cursor(const LiraTable *table, LiraValue key, size_t *cursor) {
     return 0;
 }
 
+/* The smallest power of two that is at most half full with `count` keys. */
+static size_t hash_capacity(size_t count) {
+    size_t capacity = 4u;
+    while (capacity < count * 2u && capacity <= (size_t)-1 / 2u) {
+        capacity *= 2u;
+    }
+    return capacity;
+}
+
+static int table_rehash(LiraGCState *gc, LiraTable *table,
+                        size_t new_capacity) {
+    LiraTableEntry *fresh;
+    size_t i;
+    if (new_capacity > (size_t)-1 / sizeof(LiraTableEntry)) {
+        return 0;
+    }
+    fresh = (LiraTableEntry *)calloc(new_capacity, sizeof(LiraTableEntry));
+    if (!fresh) {
+        return 0;
+    }
+    for (i = 0; i < table->entry_cap; i++) {
+        LiraTableEntry *old = &table->entries[i];
+        if (old->state == 1u) {
+            size_t mask = new_capacity - 1u;
+            size_t j = (size_t)value_hash(old->key) & mask;
+            while (fresh[j].state == 1u) {
+                j = (j + 1u) & mask;
+            }
+            fresh[j] = *old;
+        }
+    }
+    free(table->entries);
+    gc_account(gc, &table->gc, table->entry_cap * sizeof(LiraTableEntry),
+               new_capacity * sizeof(LiraTableEntry));
+    table->entries = fresh;
+    table->entry_cap = new_capacity;
+    table->entry_used = table->entry_count;
+    return 1;
+}
+
 static int table_hash_set(LiraGCState *gc, LiraTable *table, LiraValue key,
                           LiraValue value) {
     uint32_t hash;
     LiraTableEntry *found;
-    if (key.type == LIRA_VAL_STRING && key.as.string.owner == NULL) {
-        LiraString *owned;
-        /* Overwriting an existing field must not allocate a new key. */
-        if (value.type != LIRA_VAL_NIL) {
-            found = hash_find(table, key, value_hash(key));
-            if (found) {
-                found->value = value;
-                return 1;
-            }
-        }
-        owned = lira_string_new(gc, key.as.string.data,
-                                key.as.string.length);
-        if (!owned) {
-            return 0;
-        }
-        key = lira_value_owned_string(owned);
-    }
     hash = value_hash(key);
     if (value.type == LIRA_VAL_NIL) {
         found = hash_find(table, key, hash);
@@ -452,34 +548,17 @@ static int table_hash_set(LiraGCState *gc, LiraTable *table, LiraValue key,
     }
     if (table->entry_cap == 0 ||
         (table->entry_used + 1u) * 4u > table->entry_cap * 3u) {
-        size_t new_capacity = table->entry_cap == 0 ? 8u : table->entry_cap * 2u;
-        LiraTableEntry *fresh;
-        size_t i;
-        if (new_capacity < table->entry_cap ||
-            new_capacity > ((size_t)-1) / sizeof(LiraTableEntry)) {
+        /* Overwriting needs no room. */
+        found = hash_find(table, key, hash);
+        if (found) {
+            found->value = value;
+            return 1;
+        }
+        /* Sized by the live keys, so that removing and adding keys for a
+         * long time does not grow the table. */
+        if (!table_rehash(gc, table, hash_capacity(table->entry_count + 1u))) {
             return 0;
         }
-        fresh = (LiraTableEntry *)calloc(new_capacity, sizeof(LiraTableEntry));
-        if (!fresh) {
-            return 0;
-        }
-        for (i = 0; i < table->entry_cap; i++) {
-            LiraTableEntry *old = &table->entries[i];
-            if (old->state == 1u) {
-                size_t mask = new_capacity - 1u;
-                size_t j = (size_t)value_hash(old->key) & mask;
-                while (fresh[j].state == 1u) {
-                    j = (j + 1u) & mask;
-                }
-                fresh[j] = *old;
-            }
-        }
-        free(table->entries);
-        gc_account(gc, &table->gc, table->entry_cap * sizeof(LiraTableEntry),
-                   new_capacity * sizeof(LiraTableEntry));
-        table->entries = fresh;
-        table->entry_cap = new_capacity;
-        table->entry_used = table->entry_count;
     }
     {
         size_t mask = table->entry_cap - 1u;
@@ -572,4 +651,47 @@ int lira_table_set(LiraGCState *gc, LiraTable *table, LiraValue key,
         }
     }
     return table_hash_set(gc, table, key, value);
+}
+
+LiraTable *lira_table_new_sized(LiraGCState *gc, size_t narray, size_t nhash) {
+    LiraTable *table = lira_table_new(gc);
+    if (!table) {
+        return NULL;
+    }
+    /* Nothing below runs the collector. A failed reservation only means the
+     * table grows later. */
+    if (narray > 0) {
+        (void)table_array_reserve(gc, table, narray);
+    }
+    if (nhash > 0) {
+        (void)table_rehash(gc, table, hash_capacity(nhash));
+    }
+    return table;
+}
+
+int lira_table_get_str(const LiraTable *table, const char *data, size_t length,
+                       LiraValue *out) {
+    uint32_t hash = hash_bytes(data, length);
+    size_t mask, i;
+    if (table->entry_cap == 0) {
+        return 0;
+    }
+    mask = table->entry_cap - 1u;
+    for (i = (size_t)hash & mask; table->entries[i].state != 0u;
+         i = (i + 1u) & mask) {
+        const LiraTableEntry *entry = &table->entries[i];
+        if (entry->key.type == LIRA_VAL_STRING &&
+            entry->key.as.string->length == length &&
+            memcmp(entry->key.as.string->data, data, length) == 0) {
+            *out = entry->value;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int lira_table_set_str(LiraGCState *gc, LiraTable *table, const char *data,
+                       size_t length, LiraValue value) {
+    LiraString *key = lira_string_new(gc, data, length);
+    return key && lira_table_set(gc, table, lira_value_string(key), value);
 }

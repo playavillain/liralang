@@ -481,7 +481,7 @@ static int execute(LiraInterpreter *vm, int entry) {
                 break;
             case OP_LEN:
                 if (top[-1].type == LIRA_VAL_STRING) {
-                    SET_NUMBER(top[-1], (double)top[-1].as.string.length);
+                    SET_NUMBER(top[-1], (double)top[-1].as.string->length);
                 } else if (top[-1].type == LIRA_VAL_BUFFER) {
                     SET_NUMBER(top[-1], (double)top[-1].as.buffer->length);
                 } else if (top[-1].type == LIRA_VAL_TABLE) {

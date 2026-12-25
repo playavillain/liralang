@@ -21,6 +21,7 @@ typedef struct LiraGC {
     size_t size;
     unsigned char kind;
     unsigned char marked;
+    unsigned char fixed; /* never swept */
 } LiraGC;
 
 typedef void (*LiraGCMarkFn)(void *ctx);
@@ -36,6 +37,9 @@ typedef struct LiraGCState {
     LiraGC **gray;
     size_t gray_count;
     size_t gray_capacity;
+    LiraString **strings; /* intern buckets; weak references */
+    size_t string_buckets;
+    size_t string_count;
 } LiraGCState;
 
 void lira_gc_init(LiraGCState *gc, LiraGCMarkFn mark, void *mark_ctx);

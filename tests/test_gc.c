@@ -10,6 +10,10 @@
 #include "test_util.h"
 #include "value.h"
 
+static LiraValue S(LiraGCState *gc, const char *data, size_t length) {
+    return lira_value_string(lira_string_new(gc, data, length));
+}
+
 /* ------------------------------------------------------------------------- */
 /* Direct object / GC API tests                                              */
 /* ------------------------------------------------------------------------- */
@@ -32,15 +36,15 @@ static void test_direct_table_api(void) {
 
     CHECK(!lira_table_get(table, lira_value_number(1.0), &out));
     CHECK(lira_table_set(&gc, table, lira_value_number(1.0),
-                         lira_value_string("a", 1u)));
+                         S(&gc, "a", 1u)));
     CHECK(lira_table_set(&gc, table, lira_value_number(2.0),
-                         lira_value_string("b", 1u)));
+                         S(&gc, "b", 1u)));
     CHECK(lira_table_set(&gc, table, lira_value_number(3.0),
-                         lira_value_string("c", 1u)));
+                         S(&gc, "c", 1u)));
     CHECK(table->array_len == 3u);
     CHECK(lira_table_get(table, lira_value_number(1.0), &out));
-    CHECK(out.type == LIRA_VAL_STRING && out.as.string.length == 1u &&
-          out.as.string.data[0] == 'a');
+    CHECK(out.type == LIRA_VAL_STRING && out.as.string->length == 1u &&
+          out.as.string->data[0] == 'a');
     CHECK(lira_table_set(&gc, table, lira_value_number(3.0),
                          lira_value_nil()));
     CHECK(table->array_len == 2u);
@@ -65,35 +69,35 @@ static void test_direct_table_api(void) {
     CHECK(lira_table_get(table, lira_value_number(-7.0), &out));
     CHECK(out.type == LIRA_VAL_NUMBER && out.as.number == -70.0);
     CHECK(lira_table_set(&gc, table, lira_value_number(1e100),
-                         lira_value_string("big", 3u)));
+                         S(&gc, "big", 3u)));
     CHECK(lira_table_get(table, lira_value_number(1e100), &out));
-    CHECK(out.type == LIRA_VAL_STRING && out.as.string.data[0] == 'b');
+    CHECK(out.type == LIRA_VAL_STRING && out.as.string->data[0] == 'b');
     CHECK(lira_table_set(&gc, table, lira_value_bool(1),
-                         lira_value_string("yes", 3u)));
+                         S(&gc, "yes", 3u)));
     CHECK(lira_table_get(table, lira_value_bool(1), &out));
-    CHECK(out.type == LIRA_VAL_STRING && out.as.string.length == 3u);
+    CHECK(out.type == LIRA_VAL_STRING && out.as.string->length == 3u);
     CHECK(!lira_table_get(table, lira_value_bool(0), &out));
     CHECK(!lira_table_get(table, lira_value_number(0.0), &out));
     CHECK(!lira_table_get(table, lira_value_number(nan_value), &out));
     CHECK(!lira_table_get(table, lira_value_nil(), &out));
 
-    /* String keys are compared by bytes and stored as owned GC strings. */
-    CHECK(lira_table_set(&gc, table, lira_value_string("a\0b", 3u),
+    /* String keys are compared by bytes; short ones are interned. */
+    CHECK(lira_table_set(&gc, table, S(&gc, "a\0b", 3u),
                          lira_value_number(7.0)));
-    CHECK(lira_table_get(table, lira_value_string("a\0b", 3u), &out));
+    CHECK(lira_table_get(table, S(&gc, "a\0b", 3u), &out));
     CHECK(out.type == LIRA_VAL_NUMBER && out.as.number == 7.0);
-    CHECK(!lira_table_get(table, lira_value_string("a", 1u), &out));
+    CHECK(!lira_table_get(table, S(&gc, "a", 1u), &out));
     {
-        int owned = 1;
+        int interned = 1;
         size_t i;
         for (i = 0; i < table->entry_cap; i++) {
             if (table->entries[i].state == 1u &&
                 table->entries[i].key.type == LIRA_VAL_STRING &&
-                table->entries[i].key.as.string.owner == NULL) {
-                owned = 0;
+                !table->entries[i].key.as.string->interned) {
+                interned = 0;
             }
         }
-        CHECK(owned);
+        CHECK(interned);
     }
 
     /* Enough keys to force several hash-part rehashes. */
@@ -103,7 +107,7 @@ static void test_direct_table_api(void) {
         for (i = 0; i < 100; i++) {
             snprintf(key_buffer, sizeof key_buffer, "key%d", i);
             ok = ok && lira_table_set(&gc, table,
-                                      lira_value_string(key_buffer,
+                                      S(&gc, key_buffer,
                                                         strlen(key_buffer)),
                                       lira_value_number((double)i));
         }
@@ -112,7 +116,7 @@ static void test_direct_table_api(void) {
         for (i = 0; i < 100; i++) {
             snprintf(key_buffer, sizeof key_buffer, "key%d", i);
             ok = ok && lira_table_get(table,
-                                      lira_value_string(key_buffer,
+                                      S(&gc, key_buffer,
                                                         strlen(key_buffer)),
                                       &out) &&
                  out.type == LIRA_VAL_NUMBER && out.as.number == (double)i;
@@ -122,9 +126,9 @@ static void test_direct_table_api(void) {
 
     snprintf(key_buffer, sizeof key_buffer, "key%d", 50);
     CHECK(lira_table_set(&gc, table,
-                         lira_value_string(key_buffer, strlen(key_buffer)),
+                         S(&gc, key_buffer, strlen(key_buffer)),
                          lira_value_number(5000.0)));
-    CHECK(lira_table_get(table, lira_value_string(key_buffer,
+    CHECK(lira_table_get(table, S(&gc, key_buffer,
                                                   strlen(key_buffer)),
                          &out));
     CHECK(out.type == LIRA_VAL_NUMBER && out.as.number == 5000.0);
@@ -137,12 +141,12 @@ static void test_direct_table_api(void) {
             snprintf(key_buffer, sizeof key_buffer, "key%d", i);
             if (i % 2 == 0) {
                 CHECK(lira_table_set(&gc, table,
-                                     lira_value_string(key_buffer,
+                                     S(&gc, key_buffer,
                                                        strlen(key_buffer)),
                                      lira_value_nil()));
             }
             ok = ok && (lira_table_get(table,
-                                       lira_value_string(key_buffer,
+                                       S(&gc, key_buffer,
                                                          strlen(key_buffer)),
                                        &found) == (i % 2 != 0));
         }
@@ -155,14 +159,14 @@ static void test_direct_table_api(void) {
         for (i = 0; i < 100; i++) {
             snprintf(key_buffer, sizeof key_buffer, "key%d", i);
             ok = ok && lira_table_set(&gc, table,
-                                      lira_value_string(key_buffer,
+                                      S(&gc, key_buffer,
                                                         strlen(key_buffer)),
                                       lira_value_nil());
         }
         CHECK(ok);
-        CHECK(lira_table_set(&gc, table, lira_value_string("a\0b", 3u),
+        CHECK(lira_table_set(&gc, table, S(&gc, "a\0b", 3u),
                              lira_value_nil()));
-        CHECK(!lira_table_get(table, lira_value_string("key99", 5u), &out));
+        CHECK(!lira_table_get(table, S(&gc, "key99", 5u), &out));
         /* Remove the remaining hash keys (float, huge number, boolean). */
         CHECK(lira_table_set(&gc, table, lira_value_number(1.5),
                              lira_value_nil()));
@@ -247,8 +251,8 @@ static void test_direct_gc_and_marking(void) {
     CHECK(str->length == 5u);
     CHECK(strcmp(str->data, "hello") == 0);
     CHECK(gc.object_count == 1u);
-    CHECK(lira_value_equal(lira_value_owned_string(str),
-                           lira_value_string("hello", 5u)));
+    CHECK(lira_value_equal(lira_value_string(str),
+                           S(&gc, "hello", 5u)));
     lira_gc_collect(&gc);
     CHECK(gc.object_count == 0u);
     CHECK(gc.bytes == 0u);
@@ -268,8 +272,8 @@ static void test_direct_gc_and_marking(void) {
         return;
     }
     CHECK(lira_env_add(&gc, env, "child", lira_value_table(child)));
-    CHECK(lira_table_set(&gc, root, lira_value_owned_string(key_name),
-                         lira_value_owned_string(val_name)));
+    CHECK(lira_table_set(&gc, root, lira_value_string(key_name),
+                         lira_value_string(val_name)));
     CHECK(lira_table_set(&gc, root, lira_value_number(1.0),
                          lira_value_table(child)));
     CHECK(lira_table_set(&gc, root, lira_value_number(2.0),
@@ -294,10 +298,10 @@ static void test_direct_gc_and_marking(void) {
     /* Rooted objects survived and remain usable. */
     CHECK(lira_table_get(child, lira_value_number(1.0), &value));
     CHECK(value.type == LIRA_VAL_TABLE && value.as.table == root);
-    CHECK(lira_table_get(root, lira_value_string("name", 4u), &value));
-    CHECK(value.type == LIRA_VAL_STRING && value.as.string.length == 4u &&
-          memcmp(value.as.string.data, "Lira", 4u) == 0);
-    CHECK(value.as.string.owner == val_name);
+    CHECK(lira_table_get(root, S(&gc, "name", 4u), &value));
+    CHECK(value.type == LIRA_VAL_STRING && value.as.string->length == 4u &&
+          memcmp(value.as.string->data, "Lira", 4u) == 0);
+    CHECK(value.as.string == val_name);
     {
         char buffer[64];
         const char *data = NULL;

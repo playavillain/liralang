@@ -5,6 +5,12 @@
 
 #include "error.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define LIRA_INLINE static __inline__
+#else
+#define LIRA_INLINE static inline
+#endif
+
 typedef struct LiraInterpreter LiraInterpreter;
 typedef struct LiraValue LiraValue;
 typedef struct LiraNative LiraNative;
@@ -44,11 +50,7 @@ struct LiraValue {
     union {
         int boolean;
         double number;
-        struct {
-            const char *data;
-            size_t length;
-            LiraString *owner; /* GC string, or NULL for a borrowed view */
-        } string;
+        LiraString *string; /* never NULL when type is LIRA_VAL_STRING */
         LiraTable *table;
         LiraClosure *closure;
         const LiraNative *native;
@@ -62,9 +64,8 @@ struct LiraValue {
 LiraValue lira_value_nil(void);
 LiraValue lira_value_bool(int boolean);
 LiraValue lira_value_number(double number);
-/* Creates a borrowed string view: `data` must outlive the value. */
-LiraValue lira_value_string(const char *data, size_t length);
-LiraValue lira_value_owned_string(LiraString *string);
+/* nil when `string` is NULL. */
+LiraValue lira_value_string(LiraString *string);
 LiraValue lira_value_table(LiraTable *table);
 LiraValue lira_value_closure(LiraClosure *closure);
 LiraValue lira_value_native(const LiraNative *native);
@@ -74,7 +75,10 @@ LiraValue lira_value_library(LiraLibrary *library);
 LiraValue lira_value_cfunc(LiraCFunction *cfunc);
 
 const char *lira_value_type_name(LiraValueType type);
-int lira_value_is_truthy(LiraValue value);
+LIRA_INLINE int lira_value_is_truthy(LiraValue value) {
+    return value.type != LIRA_VAL_NIL &&
+           (value.type != LIRA_VAL_BOOL || value.as.boolean != 0);
+}
 int lira_value_equal(LiraValue left, LiraValue right);
 
 /* Formats a value for print(). Strings are returned as raw bytes; other

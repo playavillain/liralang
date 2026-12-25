@@ -88,11 +88,6 @@ void lira_proto_free(LiraProto *proto) {
     for (i = 0; i < proto->child_count; i++) {
         lira_proto_free(proto->children[i]);
     }
-    for (i = 0; i < proto->constant_count; i++) {
-        if (proto->constants[i].type == LIRA_VAL_STRING) {
-            free((char *)proto->constants[i].as.string.data);
-        }
-    }
     free(proto->code);
     free(proto->locs);
     free(proto->depths);
@@ -195,26 +190,22 @@ static size_t number_constant(FuncState *fs, double number) {
 
 static size_t string_constant(FuncState *fs, const char *data, size_t length) {
     LiraProto *p = fs->proto;
-    char *copy;
+    LiraString *string;
     size_t i;
     for (i = 0; i < p->constant_count; i++) {
         if (p->constants[i].type == LIRA_VAL_STRING &&
-            p->constants[i].as.string.length == length &&
-            memcmp(p->constants[i].as.string.data, data, length) == 0) {
+            p->constants[i].as.string->length == length &&
+            memcmp(p->constants[i].as.string->data, data, length) == 0) {
             return i;
         }
     }
-    copy = copy_text(data, length);
-    if (!copy) {
+    string = lira_string_fixed(&fs->interp->gc, data, length);
+    if (!string) {
         LiraLoc loc = {0, 0};
         fail(fs, loc, "out of memory");
         return 0;
     }
-    i = add_constant(fs, lira_value_string(copy, length));
-    if (*fs->failed) {
-        free(copy);
-    }
-    return i;
+    return add_constant(fs, lira_value_string(string));
 }
 
 static size_t name_constant(FuncState *fs, const char *name) {

@@ -3,16 +3,22 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "ast.h"
 #include "gc.h"
 #include "value.h"
 
+/* Strings up to this length are interned: equal bytes, equal pointer. */
+#define LIRA_SHORT_STRING 40u
+
 struct LiraString {
     LiraGC gc;
+    uint32_t hash;          /* long strings: 0 until used as a table key */
+    unsigned char interned;
+    LiraString *chain;      /* next string in the same intern bucket */
     size_t length;
-    uint32_t hash;
-    char *data;
+    char data[];            /* `length` bytes followed by '\0' */
 };
 
 typedef struct LiraTableEntry {
@@ -79,7 +85,14 @@ struct LiraEnv {
     size_t capacity;
 };
 
+/* May collect before allocating. `data` may point into a live GC object. */
 LiraString *lira_string_new(LiraGCState *gc, const char *data, size_t length);
+/* A string that is never collected, created without running the collector:
+ * for names and constants owned by the program itself. */
+LiraString *lira_string_fixed(LiraGCState *gc, const char *data,
+                              size_t length);
+/* A long string (length > LIRA_SHORT_STRING) for the caller to fill. */
+LiraString *lira_string_alloc(LiraGCState *gc, size_t length);
 LiraTable *lira_table_new(LiraGCState *gc);
 /* `length` zero bytes. */
 LiraBuffer *lira_buffer_new(LiraGCState *gc, size_t length);
@@ -101,5 +114,39 @@ int lira_table_get(const LiraTable *table, LiraValue key, LiraValue *out);
  * Returns 1 on success, 0 on allocation failure. */
 int lira_table_set(LiraGCState *gc, LiraTable *table, LiraValue key,
                    LiraValue value);
+/* The same for a string key given as bytes. Setting may allocate the key, so
+ * the table and value must be rooted. */
+int lira_table_get_str(const LiraTable *table, const char *data, size_t length,
+                       LiraValue *out);
+int lira_table_set_str(LiraGCState *gc, LiraTable *table, const char *data,
+                       size_t length, LiraValue value);
+/* A table with room for `narray` items and `nhash` other keys. */
+LiraTable *lira_table_new_sized(LiraGCState *gc, size_t narray, size_t nhash);
+
+LIRA_INLINE int lira_string_equal(const LiraString *a, const LiraString *b) {
+    return a == b || (!a->interned && a->length == b->length &&
+                      memcmp(a->data, b->data, a->length) == 0);
+}
+
+/* The value slot of an interned string key, or NULL when it is absent. */
+LIRA_INLINE LiraValue *lira_table_field(const LiraTable *table,
+                                        const LiraString *key) {
+    size_t mask, i;
+    if (table->entry_cap == 0) {
+        return NULL;
+    }
+    mask = table->entry_cap - 1u;
+    i = (size_t)key->hash & mask;
+    for (;;) {
+        LiraTableEntry *entry = &table->entries[i];
+        if (entry->key.type == LIRA_VAL_STRING && entry->key.as.string == key) {
+            return &entry->value;
+        }
+        if (entry->state == 0u) {
+            return NULL;
+        }
+        i = (i + 1u) & mask;
+    }
+}
 
 #endif

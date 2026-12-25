@@ -139,22 +139,22 @@ static int convert(LiraInterpreter *vm, const LiraCFunction *f, int i,
             if (v->type != LIRA_VAL_STRING) {
                 return wrong(vm, f, i, "string", args) >= 0;
             }
-            if (v->as.string.length &&
-                memchr(v->as.string.data, 0, v->as.string.length)) {
+            if (v->as.string->length &&
+                memchr(v->as.string->data, 0, v->as.string->length)) {
                 lira_throw(vm, "bad argument #%d to '%s' (string contains \\0)",
                            i + 1, f->name);
                 return 0;
             }
             if (type == LIRA_FFI_STR) {
-                *word = (uint64_t)(uintptr_t)v->as.string.data;
+                *word = (uint64_t)(uintptr_t)v->as.string->data;
                 return 1;
             }
-            *owned = malloc(2u * (v->as.string.length + 1u));
+            *owned = malloc(2u * (v->as.string->length + 1u));
             if (!*owned) {
                 lira_throw(vm, "out of memory");
                 return 0;
             }
-            to_utf16(v->as.string.data, v->as.string.length,
+            to_utf16(v->as.string->data, v->as.string->length,
                      (unsigned char *)*owned);
             *word = (uint64_t)(uintptr_t)*owned;
             return 1;
@@ -272,16 +272,16 @@ FN(f_load) {
     if (vm->mode != LIRA_EXEC_VM) {
         return lira_throw(vm, "ffi is not supported with --tree");
     }
-    handle = open_library(args[0].as.string.data);
+    handle = open_library(args[0].as.string->data);
     if (!handle) {
 #ifdef _WIN32
         return lira_throw(vm, "cannot load '%.150s' (Windows error %lu)",
-                          args[0].as.string.data,
+                          args[0].as.string->data,
                           (unsigned long)GetLastError());
 #else
         const char *reason = dlerror();
         return lira_throw(vm, "cannot load '%.80s': %.150s",
-                          args[0].as.string.data,
+                          args[0].as.string->data,
                           reason ? reason : "unknown error");
 #endif
     }
@@ -292,7 +292,7 @@ FN(f_load) {
     }
     library->handle = handle;
     snprintf(library->name, sizeof library->name, "%s",
-             args[0].as.string.data);
+             args[0].as.string->data);
     args[0] = lira_value_library(library);
     return 1;
 }
@@ -301,9 +301,9 @@ static int parse_type(const LiraValue *v) {
     int i;
     if (v->type == LIRA_VAL_STRING) {
         for (i = 0; i <= LIRA_FFI_WSTR; i++) {
-            if (strlen(TYPE_NAMES[i]) == v->as.string.length &&
-                memcmp(TYPE_NAMES[i], v->as.string.data,
-                       v->as.string.length) == 0) {
+            if (strlen(TYPE_NAMES[i]) == v->as.string->length &&
+                memcmp(TYPE_NAMES[i], v->as.string->data,
+                       v->as.string->length) == 0) {
                 return i;
             }
         }
@@ -385,12 +385,12 @@ FN(f_bind_symbol) {
     if (argc < 2 || args[1].type != LIRA_VAL_STRING) {
         return lira_bad_arg(vm, "bind", 1, "string", argc, args);
     }
-    target = find_symbol(args[0].as.library->handle, args[1].as.string.data);
+    target = find_symbol(args[0].as.library->handle, args[1].as.string->data);
     if (!target) {
         return lira_throw(vm, "symbol '%.100s' not found in %s",
-                          args[1].as.string.data, args[0].as.library->name);
+                          args[1].as.string->data, args[0].as.library->name);
     }
-    return make_function(vm, argc, args, target, args[1].as.string.data, 2, "bind");
+    return make_function(vm, argc, args, target, args[1].as.string->data, 2, "bind");
 }
 
 /* ffi.bind(pointer, return_type [, {parameter types}]) -> function, for
@@ -467,14 +467,14 @@ FN(f_wstr) {
     if (argc < 1 || args[0].type != LIRA_VAL_STRING) {
         return lira_bad_arg(vm, "ffi.wstr", 0, "string", argc, args);
     }
-    length = args[0].as.string.length;
+    length = args[0].as.string->length;
     b = length < LIRA_BUFFER_LIMIT / 2u - 1u
             ? lira_buffer_new(&vm->gc, 2u * (length + 1u))
             : NULL;
     if (!b) {
         return lira_throw(vm, "out of memory");
     }
-    b->length = to_utf16(args[0].as.string.data, length, b->data);
+    b->length = to_utf16(args[0].as.string->data, length, b->data);
     b->write = b->length;
     args[0] = lira_value_buffer(b);
     return 1;
@@ -498,9 +498,10 @@ int lira_open_ffi(LiraInterpreter *vm) {
 #endif
     LiraTable *ffi = lira_lib_open(vm, "ffi", FFI_LIB);
     const LiraNative *f;
-    if (!ffi ||
+    LiraString *system = lira_string_fixed(&vm->gc, os, strlen(os));
+    if (!ffi || !system ||
         !lira_lib_set(vm, ffi, "nullptr", lira_value_pointer(NULL)) ||
-        !lira_lib_set(vm, ffi, "os", lira_value_string(os, strlen(os)))) {
+        !lira_lib_set(vm, ffi, "os", lira_value_string(system))) {
         return 0;
     }
     vm->library_lib = lira_table_new(&vm->gc);

@@ -30,7 +30,7 @@ typedef enum {
 static LiraGC *value_gc(LiraValue value) {
     switch (value.type) {
         case LIRA_VAL_STRING:
-            return value.as.string.owner ? &value.as.string.owner->gc : NULL;
+            return &value.as.string->gc;
         case LIRA_VAL_TABLE:
             return value.as.table ? &value.as.table->gc : NULL;
         case LIRA_VAL_CLOSURE:
@@ -471,12 +471,12 @@ static Flow exec_stmt(LiraInterpreter *interp, const LiraStmt *stmt,
                       LiraEnv **env);
 
 static int string_compare(LiraValue left, LiraValue right) {
-    size_t left_length = left.as.string.length;
-    size_t right_length = right.as.string.length;
+    size_t left_length = left.as.string->length;
+    size_t right_length = right.as.string->length;
     size_t min_length = left_length < right_length ? left_length : right_length;
     int cmp = 0;
     if (min_length > 0) {
-        cmp = memcmp(left.as.string.data, right.as.string.data, min_length);
+        cmp = memcmp(left.as.string->data, right.as.string->data, min_length);
     }
     if (cmp != 0) {
         return cmp < 0 ? -1 : 1;
@@ -585,11 +585,19 @@ static LiraValue table_get_or_nil(const LiraTable *table, LiraValue key) {
     return lira_value_nil();
 }
 
+static LiraValue table_get_name(const LiraTable *table, const char *name) {
+    LiraValue value;
+    if (lira_table_get_str(table, name, strlen(name), &value)) {
+        return value;
+    }
+    return lira_value_nil();
+}
+
 static int concat_bytes(LiraValue value, char buffer[64], const char **data,
                         size_t *length) {
     if (value.type == LIRA_VAL_STRING) {
-        *data = value.as.string.data ? value.as.string.data : "";
-        *length = value.as.string.length;
+        *data = value.as.string->data;
+        *length = value.as.string->length;
         return 1;
     }
     if (value.type == LIRA_VAL_NUMBER) {
@@ -613,7 +621,6 @@ int lira_op_concat(LiraInterpreter *interp, LiraValue left,
     size_t left_length = 0;
     size_t right_length = 0;
     size_t total;
-    char *temporary;
     LiraString *string;
 
     if (!concat_bytes(left, left_buffer, &left_data, &left_length)) {
@@ -631,25 +638,24 @@ int lira_op_concat(LiraInterpreter *interp, LiraValue left,
         return 0;
     }
     total = left_length + right_length;
-    temporary = (char *)malloc(total + 1u);
-    if (!temporary) {
-        interp_error(interp, loc, "out of memory");
-        return 0;
+    if (total <= LIRA_SHORT_STRING) {
+        char bytes[LIRA_SHORT_STRING];
+        memcpy(bytes, left_data, left_length);
+        memcpy(bytes + left_length, right_data, right_length);
+        string = lira_string_new(&interp->gc, bytes, total);
+    } else {
+        /* Filled in place; the operands are rooted and do not move. */
+        string = lira_string_alloc(&interp->gc, total);
+        if (string) {
+            memcpy(string->data, left_data, left_length);
+            memcpy(string->data + left_length, right_data, right_length);
+        }
     }
-    if (left_length > 0) {
-        memcpy(temporary, left_data, left_length);
-    }
-    if (right_length > 0) {
-        memcpy(temporary + left_length, right_data, right_length);
-    }
-    temporary[total] = '\0';
-    string = lira_string_new(&interp->gc, temporary, total);
-    free(temporary);
     if (!string) {
         interp_error(interp, loc, "out of memory");
         return 0;
     }
-    *out = lira_value_owned_string(string);
+    *out = lira_value_string(string);
     return 1;
 }
 
@@ -837,10 +843,7 @@ static int eval_method_call_expr(LiraInterpreter *interp,
         interp->roots = saved;
         return 0;
     }
-    method = table_get_or_nil(
-        object.as.table,
-        lira_value_string(expr->as.method_call.method,
-                          strlen(expr->as.method_call.method)));
+    method = table_get_name(object.as.table, expr->as.method_call.method);
     root_push_value(interp, &method_root, method);
     argc = arg_count + 1u;
     if (argc > ((size_t)-1) / sizeof(LiraValue) ||
@@ -908,7 +911,14 @@ static int eval_table_expr(LiraInterpreter *interp, const LiraExpr *expr,
             array_index++;
             key = lira_value_number((double)array_index);
         } else if (field->kind == LIRA_FIELD_NAMED) {
-            key = lira_value_string(field->name, strlen(field->name));
+            key = lira_value_string(lira_string_new(
+                &interp->gc, field->name, strlen(field->name)));
+            if (key.type == LIRA_VAL_NIL) {
+                interp_error(interp, field->loc, "out of memory");
+                ok = 0;
+                break;
+            }
+            root_push_value(interp, &key_root, key);
         } else {
             if (!eval_expr(interp, field->key, env, &key)) {
                 ok = 0;
@@ -962,7 +972,7 @@ static int eval_expr_inner(LiraInterpreter *interp, const LiraExpr *expr,
                 interp_error(interp, expr->loc, "out of memory");
                 return 0;
             }
-            *out = lira_value_owned_string(string);
+            *out = lira_value_string(string);
             return 1;
         }
         case LIRA_EXPR_NAME: {
@@ -1006,7 +1016,7 @@ static int eval_expr_inner(LiraInterpreter *interp, const LiraExpr *expr,
                     }
                     if (operand.type == LIRA_VAL_STRING) {
                         *out = lira_value_number(
-                            (double)operand.as.string.length);
+                            (double)operand.as.string->length);
                         return 1;
                     }
                     if (operand.type == LIRA_VAL_TABLE && operand.as.table) {
@@ -1302,23 +1312,21 @@ static Flow exec_function_stmt(LiraInterpreter *interp,
     }
     root_push_value(interp, &target_root, target);
     for (name = fs->path->next; name; name = name->next) {
-        LiraValue key;
         if (target.type != LIRA_VAL_TABLE || !target.as.table) {
             interp_error(interp, stmt->loc, "attempt to index a %s value",
                          lira_value_type_name(target.type));
             interp->roots = saved;
             return FLOW_ERROR;
         }
-        key = lira_value_string(name->name, strlen(name->name));
         if (!name->next) {
-            if (!lira_table_set(&interp->gc, target.as.table, key,
-                                closure_value)) {
+            if (!lira_table_set_str(&interp->gc, target.as.table, name->name,
+                                    strlen(name->name), closure_value)) {
                 interp_error(interp, stmt->loc, "out of memory");
                 interp->roots = saved;
                 return FLOW_ERROR;
             }
         } else {
-            target = table_get_or_nil(target.as.table, key);
+            target = table_get_name(target.as.table, name->name);
             target_root.object = value_gc(target);
         }
     }

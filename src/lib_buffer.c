@@ -100,13 +100,13 @@ FN(f_from) {
     if (argc < 1 || args[0].type != LIRA_VAL_STRING) {
         return lira_bad_arg(vm, "buffer.from", 0, "string", argc, args);
     }
-    n = args[0].as.string.length;
+    n = args[0].as.string->length;
     b = lira_buffer_new(&vm->gc, n);
     if (!b) {
         return lira_throw(vm, "out of memory");
     }
     if (n) {
-        memcpy(b->data, args[0].as.string.data, n);
+        memcpy(b->data, args[0].as.string->data, n);
     }
     b->write = n;
     args[0] = lira_value_buffer(b);
@@ -268,8 +268,8 @@ FN(w_string) {
     if (argc < 2 || args[1].type != LIRA_VAL_STRING) {
         return lira_bad_arg(vm, "write_string", 1, "string", argc, args);
     }
-    s = args[1].as.string.data;
-    length = args[1].as.string.length;
+    s = args[1].as.string->data;
+    length = args[1].as.string->length;
     if (argc > 2 && args[2].type != LIRA_VAL_NIL) {
         if (!offset(vm, argc, args, 2, "write_string", &n)) {
             return -1;

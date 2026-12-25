@@ -110,7 +110,7 @@ static int helper_setindex(LiraValue *p) {
 static int helper_len(LiraValue *p) {
     size_t length;
     if (p->type == LIRA_VAL_STRING) {
-        length = p->as.string.length;
+        length = p->as.string->length;
     } else if (p->type == LIRA_VAL_TABLE) {
         length = p->as.table->array_len;
     } else {
