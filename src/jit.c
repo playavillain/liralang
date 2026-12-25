@@ -25,23 +25,30 @@
 #define ARG0 1 /* rcx */
 #define ARG1 2 /* rdx */
 #define ARG2 8 /* r8 */
+#define ARG3 9 /* r9 */
 #else
 #include <sys/mman.h>
 #define ARG0 7 /* rdi */
 #define ARG1 6 /* rsi */
 #define ARG2 2 /* rdx */
+#define ARG3 1 /* rcx */
 #endif
 
 typedef struct {
     LiraBinding *globals;
     LiraUpvalue **upvalues;
     LiraValue *stack;
+    LiraInterpreter *vm;
 } JitContext;
 
 typedef uint64_t (*JitEnter)(LiraValue *slots, JitContext *ctx,
                              const void *target);
 
-/* ---- helpers called from native code (none of them may allocate) --------- */
+/* ---- helpers called from native code ------------------------------------- */
+
+/* Native code keeps every value in its stack slot, so a helper may run the
+ * collector once it has published the stack height. Helpers returning 0 make
+ * the interpreter redo the instruction, which also reports any error. */
 
 static double helper_mod(double a, double b) { return lira_mod(a, b); }
 static double helper_idiv(double a, double b) { return floor(a / b); }
@@ -52,7 +59,14 @@ static LiraValue *helper_upvalue(const JitContext *ctx, uint64_t index) {
     return u->is_open ? &ctx->stack[u->slot] : &u->closed;
 }
 
-/* The table helpers return 0 to make the interpreter redo the instruction. */
+static void publish(const JitContext *ctx, const LiraValue *top) {
+    ctx->vm->sp = (size_t)(top - ctx->stack);
+}
+
+static int helper_equal(const LiraValue *p) {
+    return lira_value_equal(p[0], p[1]);
+}
+
 static int helper_getindex(LiraValue *p) { /* object key -> value */
     LiraValue value;
     if (p[0].type != LIRA_VAL_TABLE) {
@@ -66,38 +80,69 @@ static int helper_getindex(LiraValue *p) { /* object key -> value */
 }
 
 static int helper_getfield(LiraValue *p, const LiraValue *key) {
-    LiraValue value;
-    if (p[0].type != LIRA_VAL_TABLE) {
+    if (p->type != LIRA_VAL_TABLE) {
         return 0;
     }
-    if (!lira_table_get(p[0].as.table, *key, &value)) {
-        value = lira_value_nil();
-    }
-    p[0] = value;
+    *p = lira_table_read_field(p->as.table, *key);
     return 1;
 }
 
-/* value object key: only overwrites of existing array elements, which never
- * allocate or change the table's shape. */
-static int helper_setindex(LiraValue *p) {
-    LiraTable *table;
-    double d;
-    size_t index;
-    if (p[1].type != LIRA_VAL_TABLE || p[2].type != LIRA_VAL_NUMBER ||
-        p[0].type == LIRA_VAL_NIL) {
+static int helper_self(const JitContext *ctx, LiraValue *p,
+                       const LiraValue *key) { /* object -> method object */
+    const LiraTable *table = lira_indexable(ctx->vm, p[0]);
+    if (!table) {
         return 0;
     }
-    table = p[1].as.table;
-    d = p[2].as.number;
-    if (!(d >= 1.0 && d <= (double)table->array_len)) {
-        return 0;
-    }
-    index = (size_t)d;
-    if ((double)index != d) {
-        return 0;
-    }
-    table->array[index - 1u] = p[0];
+    p[1] = p[0];
+    p[0] = lira_table_read_field(table, *key);
     return 1;
+}
+
+/* top[-2] value, top[-1] object */
+static int helper_setfield(const JitContext *ctx, LiraValue *top,
+                           const LiraValue *key) {
+    if (top[-1].type != LIRA_VAL_TABLE) {
+        return 0;
+    }
+    publish(ctx, top);
+    return lira_table_set(&ctx->vm->gc, top[-1].as.table, *key, top[-2]);
+}
+
+/* top[-3] value, top[-2] object, top[-1] key */
+static int helper_setindex(const JitContext *ctx, LiraValue *top) {
+    LiraValue key = top[-1];
+    if (top[-2].type != LIRA_VAL_TABLE || key.type == LIRA_VAL_NIL ||
+        (key.type == LIRA_VAL_NUMBER && key.as.number != key.as.number)) {
+        return 0;
+    }
+    publish(ctx, top);
+    return lira_table_set(&ctx->vm->gc, top[-2].as.table, key, top[-3]);
+}
+
+static int helper_newtable(const JitContext *ctx, LiraValue *top,
+                           uint64_t narray, uint64_t nhash) {
+    LiraTable *table;
+    publish(ctx, top);
+    table = lira_table_new_sized(&ctx->vm->gc, (size_t)narray, (size_t)nhash);
+    if (!table) {
+        return 0;
+    }
+    *top = lira_value_table(table);
+    return 1;
+}
+
+/* top[-2] table, top[-1] value */
+static int helper_setnamed(const JitContext *ctx, LiraValue *top,
+                           const LiraValue *key) {
+    publish(ctx, top);
+    return lira_table_set(&ctx->vm->gc, top[-2].as.table, *key, top[-1]);
+}
+
+static int helper_setarray(const JitContext *ctx, LiraValue *top,
+                           uint64_t index) {
+    publish(ctx, top);
+    return lira_table_set(&ctx->vm->gc, top[-2].as.table,
+                          lira_value_number((double)index), top[-1]);
 }
 
 static int helper_len(LiraValue *p) {
@@ -213,8 +258,9 @@ static void store_double(Asm *a, long disp) { /* movsd [rbx+disp], xmm0 */
     B(a, "\xF2\x0F\x11"); mem(a, 0, RBX, disp);
 }
 
+/* Stores are 8 bytes wide so that later 8-byte copies can forward them. */
 static void store_type(Asm *a, long slot, LiraValueType type) {
-    put8(a, 0xC7u); mem(a, 0, RBX, type_at(slot)); /* mov dword [m], imm */
+    B(a, "\x48\xC7"); mem(a, 0, RBX, type_at(slot)); /* mov qword [m], imm */
     u32(a, (uint32_t)type);
 }
 
@@ -302,8 +348,96 @@ static void branch_if_falsy(Asm *a, long slot, size_t *nil_jump,
 /* eax holds 0/1 in al: store it as a boolean in `slot`. */
 static void store_bool(Asm *a, long slot) {
     B(a, "\x0F\xB6\xC0"); /* movzx eax, al */
-    put8(a, 0x89u); mem(a, RAX, RBX, num_at(slot));
+    B(a, "\x48\x89"); mem(a, RAX, RBX, num_at(slot)); /* mov [m], rax */
     store_type(a, slot, LIRA_VAL_BOOL);
+}
+
+/* ---- inline table access -------------------------------------------------- */
+
+/* The entry size must fit the 8-bit multiplier used below. */
+typedef char entry_fits[sizeof(LiraTableEntry) < 128 ? 1 : -1];
+
+#define ENTRY_TYPE \
+    (long)(offsetof(LiraTableEntry, key) + offsetof(LiraValue, type))
+#define ENTRY_KEY \
+    (long)(offsetof(LiraTableEntry, key) + offsetof(LiraValue, as))
+#define ENTRY_VALUE (long)offsetof(LiraTableEntry, value)
+
+/* mov reg, [base + disp] */
+static void load64(Asm *a, int reg, int base, long disp) {
+    B(a, "\x48\x8B");
+    mem(a, reg, base, disp);
+}
+
+/* With a table in rax, looks at the home entry of an interned key: leaves it
+ * in rcx, or takes one of the three `miss` jumps. */
+static void probe(Asm *a, const LiraString *key, size_t miss[3]) {
+    load64(a, RCX, RAX, (long)offsetof(LiraTable, entry_cap));
+    B(a, "\x48\x85\xC9"); /* test rcx, rcx */
+    miss[0] = jump(a, CC_E);
+    B(a, "\x48\xFF\xC9"); /* dec rcx: the mask */
+    B(a, "\x81\xE1");     /* and ecx, hash */
+    u32(a, key->hash);
+    B(a, "\x48\x6B\xC9"); /* imul rcx, rcx, size */
+    put8(a, (unsigned)sizeof(LiraTableEntry));
+    B(a, "\x48\x03"); /* add rcx, [rax + entries] */
+    mem(a, RCX, RAX, (long)offsetof(LiraTable, entries));
+    put8(a, 0x83u); mem(a, 7, RCX, ENTRY_TYPE); /* cmp dword [m], STRING */
+    put8(a, LIRA_VAL_STRING);
+    miss[1] = jump(a, CC_NE);
+    mov_imm64(a, RDX, (uint64_t)(uintptr_t)key);
+    B(a, "\x48\x39"); mem(a, RDX, RCX, ENTRY_KEY); /* cmp [m], rdx */
+    miss[2] = jump(a, CC_NE);
+}
+
+static void link_all(Asm *a, const size_t *jumps, size_t count) {
+    size_t i;
+    for (i = 0; i < count; i++) {
+        link_here(a, jumps[i]);
+    }
+}
+
+/* Jumps away when the value in `slot` does not have `type`. */
+static size_t unless_type(Asm *a, long slot, LiraValueType type) {
+    cmp_type(a, slot, type);
+    return jump(a, CC_NE);
+}
+
+/* With a table in rax and a number in `key`, leaves rcx pointing at that
+ * element of the array part, or takes one of the three `miss` jumps. */
+static void element(Asm *a, long key, size_t miss[3]) {
+    B(a, "\xF2\x48\x0F\x2C"); mem(a, RCX, RBX, num_at(key)); /* cvttsd2si */
+    B(a, "\xF2\x48\x0F\x2A\xC9");                 /* cvtsi2sd xmm1, rcx */
+    B(a, "\x66\x0F\x2E"); mem(a, 1, RBX, num_at(key)); /* ucomisd */
+    miss[0] = jump(a, CC_P);  /* NaN */
+    miss[1] = jump(a, CC_NE); /* not an integer */
+    B(a, "\x48\xFF\xC9");     /* dec rcx */
+    B(a, "\x48\x3B"); mem(a, RCX, RAX, (long)offsetof(LiraTable, array_len));
+    miss[2] = jump(a, CC_AE); /* unsigned: also rejects keys below 1 */
+    B(a, "\x48\xC1\xE1\x04"); /* shl rcx, 4: the size of a value */
+    B(a, "\x48\x03"); mem(a, RCX, RAX, (long)offsetof(LiraTable, array));
+}
+
+typedef char value_is_16_bytes[sizeof(LiraValue) == 16 ? 1 : -1];
+
+/* mov arg0, r12 (the context) */
+static void context_arg(Asm *a) {
+    put8(a, ARG0 >= 8 ? 0x4Du : 0x4Cu);
+    put8(a, 0x89u);
+    put8(a, 0xE0u | (unsigned)(ARG0 & 7));
+}
+
+/* The comparison result is in al. When the next instruction only branches on
+ * it, branch now; that instruction stays translated for other ways in. */
+static void use_bool(Asm *a, const LiraProto *p, size_t i, long slot) {
+    if (i + 1u < p->count &&
+        LIRA_OPCODE(p->code[i + 1u]) == OP_JUMPIFNOT) {
+        B(a, "\x84\xC0"); /* test al, al */
+        jump_to(a, CC_E, LIRA_ARG(p->code[i + 1u]), 0);
+        jump_to(a, -1, i + 2u, 0);
+    } else {
+        store_bool(a, slot);
+    }
 }
 
 /* ---- translation --------------------------------------------------------- */
@@ -327,7 +461,7 @@ static int translate(Asm *a, const LiraProto *p, size_t i) {
             return 1;
         case OP_TRUE:
         case OP_FALSE:
-            put8(a, 0xC7u); mem(a, 0, RBX, num_at(depth));
+            B(a, "\x48\xC7"); mem(a, 0, RBX, num_at(depth));
             u32(a, op == OP_TRUE);
             store_type(a, depth, LIRA_VAL_BOOL);
             return 1;
@@ -353,9 +487,7 @@ static int translate(Asm *a, const LiraProto *p, size_t i) {
         }
         case OP_GETUPVAL:
         case OP_SETUPVAL:
-            put8(a, ARG0 >= 8 ? 0x4Du : 0x4Cu); /* mov arg0, r12 */
-            put8(a, 0x89u);
-            put8(a, 0xE0u | (unsigned)(ARG0 & 7));
+            context_arg(a);
             mov_imm64(a, ARG1, (uint64_t)arg);
             CALL(a, helper_upvalue);
             if (op == OP_GETUPVAL) {
@@ -429,21 +561,28 @@ static int translate(Asm *a, const LiraProto *p, size_t i) {
             put8(a, 0x0Fu);
             put8(a, strict ? 0x97u : 0x93u); /* seta / setae al */
             put8(a, 0xC0u);
-            store_bool(a, left);
+            use_bool(a, p, i, left);
             return 1;
         }
         case OP_EQ:
-        case OP_NE:
-            require_number(a, under, i);
-            require_number(a, top, i);
+        case OP_NE: {
+            size_t other[2], done;
+            other[0] = unless_type(a, under, LIRA_VAL_NUMBER);
+            other[1] = unless_type(a, top, LIRA_VAL_NUMBER);
             load_double(a, 0, RBX, num_at(under));
             B(a, "\x66\x0F\x2E"); mem(a, 0, RBX, num_at(top));
-            B(a, "\x0F\x94\xC0");  /* sete al */
-            B(a, "\x0F\x9B\xC1");  /* setnp cl: false for NaN */
-            B(a, "\x20\xC8");      /* and al, cl */
+            B(a, "\x0F\x94\xC0"); /* sete al */
+            B(a, "\x0F\x9B\xC1"); /* setnp cl: false for NaN */
+            B(a, "\x20\xC8");     /* and al, cl */
+            done = jump(a, -1);
+            link_all(a, other, 2u);
+            lea_slot(a, ARG0, under);
+            CALL(a, helper_equal);
+            link_here(a, done);
             if (op == OP_NE) B(a, "\x34\x01"); /* xor al, 1 */
-            store_bool(a, under);
+            use_bool(a, p, i, under);
             return 1;
+        }
         case OP_NEG:
             require_number(a, top, i);
             put8(a, 0x80u); mem(a, 6, RBX, num_at(top) + 7); /* xor byte */
@@ -519,22 +658,139 @@ static int translate(Asm *a, const LiraProto *p, size_t i) {
             store_double(a, num_at(hidden));
             return 1;
         }
-        case OP_GETINDEX:
+        case OP_GETINDEX: {
+            size_t slow[5], done;
+            slow[0] = unless_type(a, under, LIRA_VAL_TABLE);
+            slow[1] = unless_type(a, top, LIRA_VAL_NUMBER);
+            load64(a, RAX, RBX, num_at(under));
+            element(a, top, slow + 2);
+            copy(a, RBX, slot_at(under), RCX, 0);
+            done = jump(a, -1);
+            link_all(a, slow, 5u);
             lea_slot(a, ARG0, under);
             CALL(a, helper_getindex);
             exit_if_zero(a, i);
+            link_here(a, done);
             return 1;
-        case OP_GETFIELD:
-            lea_slot(a, ARG0, top);
-            mov_imm64(a, ARG1, (uint64_t)(uintptr_t)&p->constants[arg]);
-            CALL(a, helper_getfield);
-            exit_if_zero(a, i);
-            return 1;
-        case OP_SETINDEX:
-            lea_slot(a, ARG0, depth - 3);
+        }
+        case OP_SETINDEX: { /* value object key */
+            size_t slow[6], done;
+            slow[0] = unless_type(a, under, LIRA_VAL_TABLE);
+            slow[1] = unless_type(a, top, LIRA_VAL_NUMBER);
+            cmp_type(a, depth - 3, LIRA_VAL_NIL); /* nil shrinks the array */
+            slow[2] = jump(a, CC_E);
+            load64(a, RAX, RBX, num_at(under));
+            element(a, top, slow + 3);
+            copy(a, RCX, 0, RBX, slot_at(depth - 3));
+            done = jump(a, -1);
+            link_all(a, slow, 6u);
+            context_arg(a);
+            lea_slot(a, ARG1, depth);
             CALL(a, helper_setindex);
             exit_if_zero(a, i);
+            link_here(a, done);
             return 1;
+        }
+        case OP_GETFIELD: {
+            const LiraString *key = p->constants[arg].as.string;
+            size_t miss[3], done = 0, other;
+            other = unless_type(a, top, LIRA_VAL_TABLE);
+            if (key->interned) {
+                load64(a, RAX, RBX, num_at(top));
+                probe(a, key, miss);
+                copy(a, RBX, slot_at(top), RCX, ENTRY_VALUE);
+                done = jump(a, -1);
+                link_all(a, miss, 3u);
+            }
+            lea_slot(a, ARG0, top);
+            mov_imm64(a, ARG1, (uint64_t)(uintptr_t)&p->constants[arg]);
+            CALL(a, helper_getfield); /* cannot fail: it is a table */
+            if (key->interned) {
+                link_here(a, done);
+            }
+            done = jump(a, -1);
+            link_here(a, other);
+            jump_to(a, -1, i, 1);
+            link_here(a, done);
+            return 1;
+        }
+        case OP_SELF: {
+            const LiraString *key = p->constants[arg].as.string;
+            size_t miss[3], done = 0, other = 0;
+            if (key->interned) {
+                other = unless_type(a, top, LIRA_VAL_TABLE);
+                load64(a, RAX, RBX, num_at(top));
+                probe(a, key, miss);
+                copy(a, RBX, slot_at(depth), RBX, slot_at(top));
+                copy(a, RBX, slot_at(top), RCX, ENTRY_VALUE);
+                done = jump(a, -1);
+                link_all(a, miss, 3u);
+                link_here(a, other);
+            }
+            context_arg(a);
+            lea_slot(a, ARG1, top);
+            mov_imm64(a, ARG2, (uint64_t)(uintptr_t)&p->constants[arg]);
+            CALL(a, helper_self);
+            exit_if_zero(a, i);
+            if (key->interned) {
+                link_here(a, done);
+            }
+            return 1;
+        }
+        case OP_SETFIELD: { /* value object */
+            const LiraString *key = p->constants[arg].as.string;
+            size_t slow[5], done = 0;
+            if (key->interned) {
+                slow[0] = unless_type(a, top, LIRA_VAL_TABLE);
+                cmp_type(a, under, LIRA_VAL_NIL); /* nil removes the key */
+                slow[1] = jump(a, CC_E);
+                load64(a, RAX, RBX, num_at(top));
+                probe(a, key, slow + 2);
+                copy(a, RCX, ENTRY_VALUE, RBX, slot_at(under));
+                done = jump(a, -1);
+                link_all(a, slow, 5u);
+            }
+            context_arg(a);
+            lea_slot(a, ARG1, depth);
+            mov_imm64(a, ARG2, (uint64_t)(uintptr_t)&p->constants[arg]);
+            CALL(a, helper_setfield);
+            exit_if_zero(a, i);
+            if (key->interned) {
+                link_here(a, done);
+            }
+            return 1;
+        }
+        case OP_NEWTABLE:
+            context_arg(a);
+            lea_slot(a, ARG1, depth);
+            mov_imm64(a, ARG2, LIRA_B(instr));
+            mov_imm64(a, ARG3, LIRA_C(instr));
+            CALL(a, helper_newtable);
+            exit_if_zero(a, i);
+            return 1;
+        case OP_SETNAMED:
+        case OP_SETARRAY:
+            context_arg(a);
+            lea_slot(a, ARG1, depth);
+            if (op == OP_SETNAMED) {
+                mov_imm64(a, ARG2, (uint64_t)(uintptr_t)&p->constants[arg]);
+                CALL(a, helper_setnamed);
+            } else {
+                mov_imm64(a, ARG2, (uint64_t)arg);
+                CALL(a, helper_setarray);
+            }
+            exit_if_zero(a, i);
+            return 1;
+        case OP_TFORTEST: {
+            long hidden = (long)arg;
+            size_t ended;
+            cmp_type(a, hidden + 3, LIRA_VAL_NIL);
+            ended = jump(a, CC_E); /* on to the exit jump */
+            copy(a, RBX, slot_at(hidden + 2), RBX, slot_at(hidden + 3));
+            jump_to(a, -1, i + 2u, 0);
+            link_here(a, ended);
+            return 1;
+        }
         case OP_LEN:
             lea_slot(a, ARG0, top);
             CALL(a, helper_len);
@@ -795,6 +1051,7 @@ size_t lira_jit_run(const LiraJit *jit, LiraInterpreter *vm,
     ctx.globals = vm->globals->bindings;
     ctx.upvalues = closure ? closure->upvalues : NULL;
     ctx.stack = vm->stack;
+    ctx.vm = vm;
     memcpy(&enter, &start, sizeof enter); /* object -> function pointer */
     return (size_t)enter(slots, &ctx, jit->memory + jit->entry[at]);
 }

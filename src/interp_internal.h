@@ -102,6 +102,21 @@ static inline double lira_mod(double a, double b) {
     return r;
 }
 
+/* The table consulted when `v` is indexed, or NULL. */
+LIRA_INLINE const LiraTable *lira_indexable(const LiraInterpreter *vm,
+                                            LiraValue v) {
+    if (v.type == LIRA_VAL_TABLE) {
+        return v.as.table;
+    }
+    if (v.type == LIRA_VAL_LIBRARY) {
+        return vm->library_lib;
+    }
+    if (v.type == LIRA_VAL_BUFFER) {
+        return vm->buffer_lib;
+    }
+    return v.type == LIRA_VAL_STRING ? vm->string_lib : NULL;
+}
+
 void lira_interp_error_at(LiraInterpreter *interp, LiraLoc loc,
                           const char *fmt, ...);
 /* Each returns 1 on success and reports the error otherwise. Operands must be

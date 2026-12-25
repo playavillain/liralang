@@ -180,20 +180,6 @@ static int precall(LiraInterpreter *vm, size_t func, int nargs, int want,
     return 0;
 }
 
-/* The method table used when a value is indexed, or NULL. */
-static const LiraTable *indexable(const LiraInterpreter *vm, LiraValue v) {
-    if (v.type == LIRA_VAL_TABLE) {
-        return v.as.table;
-    }
-    if (v.type == LIRA_VAL_LIBRARY) {
-        return vm->library_lib;
-    }
-    if (v.type == LIRA_VAL_BUFFER) {
-        return vm->buffer_lib;
-    }
-    return v.type == LIRA_VAL_STRING ? vm->string_lib : NULL;
-}
-
 /* Runs frames until only `entry` of them remain. */
 static int execute(LiraInterpreter *vm, int entry) {
     LiraFrame *frame;
@@ -405,7 +391,7 @@ static int execute(LiraInterpreter *vm, int entry) {
                         break;
                     }
                 }
-                table = indexable(vm, top[-2]);
+                table = lira_indexable(vm, top[-2]);
                 if (!table) {
                     THROW("attempt to index a %s value",
                           lira_value_type_name(top[-2].type));
@@ -418,7 +404,7 @@ static int execute(LiraInterpreter *vm, int entry) {
                 break;
             }
             case OP_GETFIELD: {
-                const LiraTable *table = indexable(vm, top[-1]);
+                const LiraTable *table = lira_indexable(vm, top[-1]);
                 if (!table) {
                     THROW("attempt to index a %s value",
                           lira_value_type_name(top[-1].type));
@@ -464,7 +450,7 @@ static int execute(LiraInterpreter *vm, int entry) {
                 top -= 2;
                 break;
             case OP_SELF: {
-                const LiraTable *table = indexable(vm, top[-1]);
+                const LiraTable *table = lira_indexable(vm, top[-1]);
                 if (!table) {
                     THROW("attempt to index a %s value",
                           lira_value_type_name(top[-1].type));

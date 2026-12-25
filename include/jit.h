@@ -12,7 +12,9 @@
  * instruction. Calls, returns, allocations and errors stay in the VM. */
 
 /* A prototype is compiled after this many calls plus loop iterations. */
+#ifndef LIRA_JIT_THRESHOLD
 #define LIRA_JIT_THRESHOLD 100u
+#endif
 
 typedef struct LiraJit {
     unsigned char *memory;
