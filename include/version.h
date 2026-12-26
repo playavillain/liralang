@@ -1,6 +1,6 @@
 #ifndef LIRA_VERSION_H
 #define LIRA_VERSION_H
 
-#define LIRA_VERSION "0.7.1"
+#define LIRA_VERSION "0.7.2"
 
 #endif
