@@ -618,6 +618,16 @@ static void patch_continues(FuncState *fs, const Loop *loop, size_t target) {
     }
 }
 
+/* The constant of a `obj.name` or `obj["name"]` target, or -1. */
+static long field_key(FuncState *fs, const LiraExpr *target) {
+    const LiraExpr *key = strip_parens(target->as.index.key);
+    if (key->kind != LIRA_EXPR_STRING) {
+        return -1;
+    }
+    return (long)string_constant(fs, key->as.string.data,
+                                 key->as.string.length);
+}
+
 static void compile_assign(FuncState *fs, const LiraStmt *stmt) {
     const LiraExprList *targets = stmt->as.assign.targets;
     const LiraExprList *values = stmt->as.assign.values;
@@ -633,7 +643,13 @@ static void compile_assign(FuncState *fs, const LiraStmt *stmt) {
         if (target->kind == LIRA_EXPR_NAME) {
             store_name(fs, target->as.name, stmt->loc);
         } else {
+            long field;
             compile_expr(fs, target->as.index.object);
+            field = field_key(fs, target);
+            if (field >= 0) {
+                emit(fs, OP_SETFIELD, (size_t)field, -2, target->loc);
+                return;
+            }
             if (!is_trivial(target->as.index.key)) {
                 emit(fs, OP_CHECKTABLE, 0, 0, target->loc);
             }
@@ -690,6 +706,19 @@ static void compile_compound(FuncState *fs, const LiraStmt *stmt) {
     }
     /* The table and key are evaluated once. */
     compile_expr(fs, target->as.index.object);
+    {
+        long field = field_key(fs, target);
+        if (field >= 0) {
+            emit(fs, OP_GETLOCAL, base, 1, target->loc);
+            emit(fs, OP_GETFIELD, (size_t)field, 0, target->loc);
+            compile_expr(fs, stmt->as.compound.value);
+            emit(fs, op, 0, -1, stmt->loc);
+            emit(fs, OP_GETLOCAL, base, 1, target->loc);
+            emit(fs, OP_SETFIELD, (size_t)field, -2, target->loc);
+            emit(fs, OP_POP, 1u, -1, target->loc);
+            return;
+        }
+    }
     compile_expr(fs, target->as.index.key);
     emit(fs, OP_GETLOCAL, base, 1, target->loc);
     emit(fs, OP_GETLOCAL, base + 1u, 1, target->loc);
