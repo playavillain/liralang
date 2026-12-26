@@ -37,6 +37,7 @@
 #endif
 
 #include "test_util.h"
+#include "version.h"
 
 static int write_file(const char *path, const char *content) {
     FILE *file = fopen(path, "wb");
@@ -125,14 +126,13 @@ static void test_cli_execute_inline(void) {
 
     code = run_cli("--version", out, sizeof out, err, sizeof err);
     CHECK(code == 0);
-    CHECK(strstr(out, "0.7.0") != NULL);
-    CHECK(strstr(out, "0.7.0") != NULL);
+    CHECK(strstr(out, LIRA_VERSION) != NULL);
     CHECK_STR_EQ(err, "");
 
     code = run_cli("--help", out, sizeof out, err, sizeof err);
     CHECK(code == 0);
     CHECK(strstr(out, "Usage: lira") != NULL);
-    CHECK(strstr(out, "0.7.0") != NULL);
+    CHECK(strstr(out, LIRA_VERSION) != NULL);
     CHECK_STR_EQ(err, "");
 }
 

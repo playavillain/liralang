@@ -9,8 +9,7 @@
 #include "jit.h"
 #include "lexer.h"
 #include "parser.h"
-
-#define LIRA_VERSION "0.7.0"
+#include "version.h"
 
 static void print_usage(FILE *out) {
     fputs("Lira " LIRA_VERSION "\n"
