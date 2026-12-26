@@ -2,6 +2,7 @@
  * Run from the project root: make bench */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #include "arena.h"
@@ -41,7 +42,8 @@ static double run(const char *source, LiraExecMode mode, int jit, FILE *out) {
 int main(void) {
     static const char *const names[] = {"fib",    "primes",  "loop",
                                         "tables", "fields",  "methods",
-                                        "calls",  "records", "strings"};
+                                        "calls",  "records", "strings",
+                                        "objects"};
     size_t n;
     printf("%-8s %9s %9s %9s %11s\n", "script", "tree, s", "vm, s", "jit, s",
            "jit vs vm");
@@ -54,6 +56,7 @@ int main(void) {
         FILE *out = tmpfile();
         int i;
         int mode;
+        int tree;
         snprintf(path, sizeof path, "benchmarks/%s.lira", names[n]);
         file = fopen(path, "rb");
         if (!file || !out) {
@@ -63,8 +66,9 @@ int main(void) {
         length = fread(source, 1, sizeof source - 1, file);
         source[length] = '\0';
         fclose(file);
+        tree = strstr(source, "setmetatable") == NULL; /* needs the VM */
         for (i = 0; i < 3; i++) {
-            for (mode = 0; mode < 3; mode++) {
+            for (mode = tree ? 0 : 1; mode < 3; mode++) {
                 double s = run(source, mode ? LIRA_EXEC_VM : LIRA_EXEC_TREE,
                                mode == 2, out);
                 if (s < best[mode]) {
@@ -73,8 +77,13 @@ int main(void) {
             }
         }
         fclose(out);
-        printf("%-8s %9.3f %9.3f %9.3f %10.2fx\n", names[n], best[0],
-               best[1], best[2], best[1] / (best[2] > 0 ? best[2] : 1e-9));
+        if (tree) {
+            printf("%-8s %9.3f", names[n], best[0]);
+        } else {
+            printf("%-8s %9s", names[n], "-");
+        }
+        printf(" %9.3f %9.3f %10.2fx\n", best[1], best[2],
+               best[1] / (best[2] > 0 ? best[2] : 1e-9));
     }
     return 0;
 }

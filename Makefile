@@ -28,7 +28,7 @@ OBJ_DIR := $(BUILD_DIR)/obj
 BIN_DIR := $(BUILD_DIR)/bin
 LIRA := $(BIN_DIR)/lira$(EXE)
 
-LIB_SRCS := src/arena.c src/error.c src/lexer.c src/ast.c src/parser.c src/value.c src/object.c src/gc.c src/interp.c src/compiler.c src/vm.c src/jit.c src/lib.c src/lib_buffer.c src/lib_ffi.c src/console.c
+LIB_SRCS := src/arena.c src/error.c src/lexer.c src/ast.c src/parser.c src/value.c src/object.c src/gc.c src/interp.c src/compiler.c src/vm.c src/meta.c src/jit.c src/lib.c src/lib_buffer.c src/lib_ffi.c src/console.c
 LIB_OBJS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(LIB_SRCS))
 MAIN_OBJ := $(OBJ_DIR)/main.o
 HEADERS := $(wildcard include/*.h) $(wildcard src/*.h)

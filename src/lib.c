@@ -59,9 +59,7 @@ static int bad_arg(LiraInterpreter *vm, const char *fn, int i,
     } while (0)
 #define WANT_FUNCTION(i, fn)                                 \
     do {                                                     \
-        if ((i) >= argc || (args[i].type != LIRA_VAL_CLOSURE && \
-                            args[i].type != LIRA_VAL_NATIVE && \
-                          args[i].type != LIRA_VAL_CFUNC)) {   \
+        if ((i) >= argc || !lira_is_callable(vm, args[i])) { \
             return bad_arg(vm, fn, i, "function", argc, args); \
         }                                                    \
     } while (0)
@@ -173,6 +171,33 @@ static int call(LiraInterpreter *vm, LiraValue fn, const LiraValue *a, int n,
     return 1;
 }
 
+/* Replaces *slot by what its __tostring returns, if it has one. */
+static int apply_tostring(LiraInterpreter *vm, LiraValue *slot) {
+    LiraValue handler = lira_meta_of(vm, *slot, LIRA_MM_TOSTRING);
+    LiraValue result;
+    if (handler.type == LIRA_VAL_NIL) {
+        return 1;
+    }
+    if (!call(vm, handler, slot, 1, &result)) {
+        return 0;
+    }
+    if (result.type == LIRA_VAL_NUMBER) { /* accepted, as in Lua */
+        char scratch[128];
+        const char *data;
+        size_t length;
+        *slot = result;
+        return lira_value_format(slot, scratch, sizeof scratch, &data,
+                                 &length) &&
+               new_string(vm, slot, data, length);
+    }
+    if (result.type != LIRA_VAL_STRING) {
+        lira_throw(vm, "'__tostring' must return a string");
+        return 0;
+    }
+    *slot = result;
+    return 1;
+}
+
 /* ---- growable byte buffer ------------------------------------------------ */
 
 typedef struct {
@@ -244,6 +269,9 @@ static int emit_values(LiraInterpreter *vm, int argc, LiraValue *args,
         char scratch[128];
         const char *data;
         size_t length;
+        if (!apply_tostring(vm, &args[i])) {
+            return -1;
+        }
         if (line && i > 0) {
             fputc('\t', out);
         }
@@ -311,6 +339,9 @@ FN(b_tostring) {
     const char *data;
     size_t length;
     WANT_ANY(0, "tostring");
+    if (!apply_tostring(vm, &args[0])) {
+        return -1;
+    }
     if (args[0].type == LIRA_VAL_STRING) {
         return 1;
     }
@@ -508,6 +539,82 @@ FN(b_next) {
     return 2;
 }
 
+/* setmetatable(t, mt | nil) -> t */
+FN(b_setmetatable) {
+    WANT_TABLE(0, "setmetatable");
+    if (argc < 2 || (args[1].type != LIRA_VAL_NIL &&
+                     args[1].type != LIRA_VAL_TABLE)) {
+        return bad_arg(vm, "setmetatable", 1, "nil or table", argc, args);
+    }
+    if (vm->mode != LIRA_EXEC_VM) {
+        return lira_throw(vm, "setmetatable is not supported with --tree");
+    }
+    if (lira_meta_of(vm, args[0], LIRA_MM_METATABLE).type != LIRA_VAL_NIL) {
+        return lira_throw(vm, "cannot change a protected metatable");
+    }
+    args[0].as.table->meta =
+        args[1].type == LIRA_VAL_TABLE ? args[1].as.table : NULL;
+    return 1;
+}
+
+/* getmetatable(v) -> the metatable, its __metatable field, or nil */
+FN(b_getmetatable) {
+    LiraValue shown;
+    WANT_ANY(0, "getmetatable");
+    if (args[0].type != LIRA_VAL_TABLE || !args[0].as.table->meta) {
+        return ret(args, lira_value_nil());
+    }
+    shown = lira_meta_of(vm, args[0], LIRA_MM_METATABLE);
+    return ret(args, shown.type != LIRA_VAL_NIL
+                         ? shown
+                         : lira_value_table(args[0].as.table->meta));
+}
+
+FN(b_rawget) {
+    LiraValue value;
+    WANT_TABLE(0, "rawget");
+    WANT_ANY(1, "rawget");
+    if (!lira_table_get(args[0].as.table, args[1], &value)) {
+        value = lira_value_nil();
+    }
+    return ret(args, value);
+}
+
+FN(b_rawset) {
+    WANT_TABLE(0, "rawset");
+    WANT_ANY(1, "rawset");
+    WANT_ANY(2, "rawset");
+    if (args[1].type == LIRA_VAL_NIL) {
+        return lira_throw(vm, "table index is nil");
+    }
+    if (args[1].type == LIRA_VAL_NUMBER &&
+        args[1].as.number != args[1].as.number) {
+        return lira_throw(vm, "table index is NaN");
+    }
+    if (!lira_table_set(&vm->gc, args[0].as.table, args[1], args[2])) {
+        return OOM();
+    }
+    return 1;
+}
+
+FN(b_rawequal) {
+    WANT_ANY(0, "rawequal");
+    WANT_ANY(1, "rawequal");
+    return ret(args, lira_value_bool(lira_value_equal(args[0], args[1])));
+}
+
+FN(b_rawlen) {
+    if (argc > 0 && args[0].type == LIRA_VAL_TABLE) {
+        return ret(args, lira_value_number(
+                             (double)args[0].as.table->array_len));
+    }
+    if (argc > 0 && args[0].type == LIRA_VAL_STRING) {
+        return ret(args, lira_value_number(
+                             (double)args[0].as.string->length));
+    }
+    return bad_arg(vm, "rawlen", 0, "table or string", argc, args);
+}
+
 /* pairs() walks a snapshot of the keys, so the loop body may change the table.
  * State table: [0] = position, [1] = the table, [2..] = keys. */
 FN(pairs_step) {
@@ -543,7 +650,18 @@ int lira_lib_pairs(LiraInterpreter *vm, LiraValue *slot) {
     size_t n = 1;
     LiraValue key;
     LiraValue value;
-    LiraTable *state = push_table(vm);
+    LiraTable *state;
+    LiraValue handler = lira_meta_of(vm, slot[0], LIRA_MM_PAIRS);
+    if (handler.type != LIRA_VAL_NIL) { /* __pairs(t) gives all three */
+        if (!push(vm, handler) || !push(vm, slot[0]) ||
+            lira_vm_call(vm, mark, 1, 3) < 0) {
+            return 0;
+        }
+        memmove(slot, vm->stack + mark, 3u * sizeof(LiraValue));
+        vm->sp = mark;
+        return 1;
+    }
+    state = push_table(vm);
     if (!state || !set_index(vm, state, 1u, slot[0]) ||
         !set_index(vm, state, 0u, lira_value_number(2))) {
         return 0;
@@ -575,6 +693,24 @@ FN(ipairs_step) {
     WANT_TABLE(0, "ipairs iterator");
     WANT_NUMBER(1, "ipairs iterator");
     i = args[1].as.number + 1.0;
+    if (args[0].as.table->meta) { /* ipairs respects __index */
+        LiraLoc nowhere = {0, 0};
+        LiraValue key = lira_value_number(i);
+        if (!lira_table_get(args[0].as.table, key, &value)) {
+            value = lira_value_nil();
+        }
+        if (value.type == LIRA_VAL_NIL &&
+            !lira_meta_lookup(vm, args[0].as.table, key, &value) &&
+            !lira_meta_index(vm, args[0], key, nowhere, &value)) {
+            return -1;
+        }
+        if (value.type == LIRA_VAL_NIL) {
+            return ret(args, value);
+        }
+        args[0] = lira_value_number(i);
+        args[1] = value;
+        return 2;
+    }
     if (!lira_table_get(args[0].as.table, lira_value_number(i), &value)) {
         return ret(args, lira_value_nil());
     }
@@ -1001,6 +1137,10 @@ FN(s_format) {
         }
         if (kind == 's') {
             spec[n] = '\0';
+            if (!apply_tostring(vm, &args[next])) {
+                free(b.data);
+                return -1;
+            }
             if (n == 1) {
                 if (!add_value(&b, &args[next++])) goto invalid;
             } else {
@@ -1803,6 +1943,9 @@ static const LiraNative BASE[] = {
     {"pcall", b_pcall},       {"select", b_select}, {"next", b_next},
     {"pairs", b_pairs},       {"ipairs", b_ipairs}, {"unpack", t_unpack},
     {"require", b_require},
+    {"setmetatable", b_setmetatable},     {"getmetatable", b_getmetatable},
+    {"rawget", b_rawget},     {"rawset", b_rawset},
+    {"rawequal", b_rawequal}, {"rawlen", b_rawlen},
     {NULL, NULL}};
 
 static const LiraNative MATH[] = {
@@ -1891,6 +2034,9 @@ int lira_new_string(LiraInterpreter *vm, LiraValue *slot, const char *data,
 int lira_open_libs(LiraInterpreter *vm) {
     const LiraNative *f;
     LiraTable *math;
+    if (!lira_meta_open(vm)) {
+        return 0;
+    }
     for (f = BASE; f->name; f++) {
         if (!lira_env_add(&vm->gc, vm->globals, f->name,
                           lira_value_native(f))) {

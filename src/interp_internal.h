@@ -37,6 +37,14 @@ typedef struct LiraName {
     char text[];
 } LiraName;
 
+typedef enum {
+    LIRA_MM_INDEX, LIRA_MM_NEWINDEX, LIRA_MM_CALL, LIRA_MM_EQ, LIRA_MM_LT,
+    LIRA_MM_LE, LIRA_MM_LEN, LIRA_MM_CONCAT, LIRA_MM_ADD, LIRA_MM_SUB,
+    LIRA_MM_MUL, LIRA_MM_DIV, LIRA_MM_IDIV, LIRA_MM_MOD, LIRA_MM_POW,
+    LIRA_MM_UNM, LIRA_MM_TOSTRING, LIRA_MM_METATABLE, LIRA_MM_PAIRS,
+    LIRA_MM_COUNT
+} LiraMetaEvent;
+
 /* A module being loaded; lives on the C stack of require(). */
 typedef struct LiraLoading {
     const char *name;
@@ -67,6 +75,7 @@ struct LiraInterpreter {
     uint64_t random_state;
     char *script_dir;        /* with trailing separator, or NULL */
     LiraTable *loaded;       /* package.loaded */
+    LiraValue meta_names[LIRA_MM_COUNT]; /* "__index" and friends */
     struct LiraLoading *loading; /* require() calls in progress */
     size_t sp;               /* live values, scanned by the GC */
     LiraUpvalue *open;       /* open upvalues, highest slot first */
@@ -140,6 +149,39 @@ int lira_table_iterate(const LiraTable *table, size_t *cursor, LiraValue *key,
                        LiraValue *value);
 /* Cursor that continues after `key`; returns 0 for an unknown key. */
 int lira_table_cursor(const LiraTable *table, LiraValue key, size_t *cursor);
+
+/* meta.c. The functions returning int report errors and return 0, except
+ * where noted. */
+int lira_meta_open(LiraInterpreter *interp);
+LiraValue lira_meta_field(const LiraInterpreter *interp, const LiraTable *mt,
+                          LiraMetaEvent event);
+/* The metamethod of a value, nil when it has none. */
+LiraValue lira_meta_of(const LiraInterpreter *interp, LiraValue v,
+                       LiraMetaEvent event);
+int lira_is_callable(const LiraInterpreter *interp, LiraValue v);
+/* Calls handler(args...) above vm->sp and stores the first result. */
+int lira_meta_call(LiraInterpreter *interp, LiraValue handler,
+                   const LiraValue *args, int n, LiraLoc loc, LiraValue *out);
+/* After a raw miss on a table with a metatable: follows __index tables without
+ * running code. Returns 0 (no error) when lira_meta_index is needed. */
+int lira_meta_lookup(const LiraInterpreter *interp, const LiraTable *t,
+                     LiraValue key, LiraValue *out);
+int lira_meta_index(LiraInterpreter *interp, LiraValue object, LiraValue key,
+                    LiraLoc loc, LiraValue *out);
+/* True when t[key] = v has to go through __newindex. Not an error code. */
+int lira_meta_intercepts(const LiraInterpreter *interp, const LiraTable *t,
+                         LiraValue key);
+int lira_meta_newindex(LiraInterpreter *interp, LiraValue object,
+                       LiraValue key, LiraValue value, LiraLoc loc);
+int lira_meta_arith(LiraInterpreter *interp, LiraMetaEvent event, LiraValue a,
+                    LiraValue b, LiraLoc loc, LiraValue *out);
+int lira_meta_compare(LiraInterpreter *interp, LiraBinaryOp op, LiraValue a,
+                      LiraValue b, LiraLoc loc, LiraValue *out);
+int lira_meta_concat(LiraInterpreter *interp, LiraValue a, LiraValue b,
+                     LiraLoc loc, LiraValue *out);
+/* For two different tables: applies __eq, if any, to *equal. */
+int lira_meta_equal(LiraInterpreter *interp, LiraValue a, LiraValue b,
+                    LiraLoc loc, int *equal);
 
 /* Records the source of the running function in the current error. */
 void lira_vm_error_source(LiraInterpreter *interp);

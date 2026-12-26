@@ -202,6 +202,7 @@ LiraTable *lira_table_new(LiraGCState *gc) {
     table->entry_count = 0;
     table->entry_used = 0;
     table->entry_cap = 0;
+    table->meta = NULL;
     return table;
 }
 

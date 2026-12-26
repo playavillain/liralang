@@ -63,11 +63,24 @@ static void publish(const JitContext *ctx, const LiraValue *top) {
     ctx->vm->sp = (size_t)(top - ctx->stack);
 }
 
-static int helper_equal(const LiraValue *p) {
-    return lira_value_equal(p[0], p[1]);
+/* 0 or 1, or 2 when __eq may apply: the VM redoes the comparison then. */
+static int helper_equal(const JitContext *ctx, const LiraValue *p) {
+    if (lira_value_equal(p[0], p[1])) {
+        return 1;
+    }
+    return p[0].type == LIRA_VAL_TABLE && p[1].type == LIRA_VAL_TABLE &&
+                   (lira_meta_of(ctx->vm, p[0], LIRA_MM_EQ).type !=
+                        LIRA_VAL_NIL ||
+                    lira_meta_of(ctx->vm, p[1], LIRA_MM_EQ).type !=
+                        LIRA_VAL_NIL)
+               ? 2
+               : 0;
 }
 
-static int helper_getindex(LiraValue *p) { /* object key -> value */
+/* The helpers below return 0 when a metamethod has to run: the VM then
+ * executes the instruction. __index tables are followed here. */
+static int helper_getindex(const JitContext *ctx,
+                           LiraValue *p) { /* object key -> value */
     LiraValue value;
     if (p[0].type != LIRA_VAL_TABLE) {
         return 0;
@@ -75,33 +88,52 @@ static int helper_getindex(LiraValue *p) { /* object key -> value */
     if (!lira_table_get(p[0].as.table, p[1], &value)) {
         value = lira_value_nil();
     }
+    if (value.type == LIRA_VAL_NIL && p[0].as.table->meta &&
+        !lira_meta_lookup(ctx->vm, p[0].as.table, p[1], &value)) {
+        return 0;
+    }
     p[0] = value;
     return 1;
 }
 
-static int helper_getfield(LiraValue *p, const LiraValue *key) {
+static int helper_getfield(const JitContext *ctx, LiraValue *p,
+                           const LiraValue *key) {
+    LiraValue value;
     if (p->type != LIRA_VAL_TABLE) {
         return 0;
     }
-    *p = lira_table_read_field(p->as.table, *key);
+    value = lira_table_read_field(p->as.table, *key);
+    if (value.type == LIRA_VAL_NIL && p->as.table->meta &&
+        !lira_meta_lookup(ctx->vm, p->as.table, *key, &value)) {
+        return 0;
+    }
+    *p = value;
     return 1;
 }
 
 static int helper_self(const JitContext *ctx, LiraValue *p,
                        const LiraValue *key) { /* object -> method object */
     const LiraTable *table = lira_indexable(ctx->vm, p[0]);
+    LiraValue value;
     if (!table) {
         return 0;
     }
+    value = lira_table_read_field(table, *key);
+    if (value.type == LIRA_VAL_NIL && p[0].type == LIRA_VAL_TABLE &&
+        table->meta && !lira_meta_lookup(ctx->vm, table, *key, &value)) {
+        return 0;
+    }
     p[1] = p[0];
-    p[0] = lira_table_read_field(table, *key);
+    p[0] = value;
     return 1;
 }
 
 /* top[-2] value, top[-1] object */
 static int helper_setfield(const JitContext *ctx, LiraValue *top,
                            const LiraValue *key) {
-    if (top[-1].type != LIRA_VAL_TABLE) {
+    if (top[-1].type != LIRA_VAL_TABLE ||
+        (top[-1].as.table->meta &&
+         lira_meta_intercepts(ctx->vm, top[-1].as.table, *key))) {
         return 0;
     }
     publish(ctx, top);
@@ -112,7 +144,9 @@ static int helper_setfield(const JitContext *ctx, LiraValue *top,
 static int helper_setindex(const JitContext *ctx, LiraValue *top) {
     LiraValue key = top[-1];
     if (top[-2].type != LIRA_VAL_TABLE || key.type == LIRA_VAL_NIL ||
-        (key.type == LIRA_VAL_NUMBER && key.as.number != key.as.number)) {
+        (key.type == LIRA_VAL_NUMBER && key.as.number != key.as.number) ||
+        (top[-2].as.table->meta &&
+         lira_meta_intercepts(ctx->vm, top[-2].as.table, key))) {
         return 0;
     }
     publish(ctx, top);
@@ -145,11 +179,12 @@ static int helper_setarray(const JitContext *ctx, LiraValue *top,
                           lira_value_number((double)index), top[-1]);
 }
 
-static int helper_len(LiraValue *p) {
+static int helper_len(const JitContext *ctx, LiraValue *p) {
     size_t length;
     if (p->type == LIRA_VAL_STRING) {
         length = p->as.string->length;
-    } else if (p->type == LIRA_VAL_TABLE) {
+    } else if (p->type == LIRA_VAL_TABLE &&
+               lira_meta_of(ctx->vm, *p, LIRA_MM_LEN).type == LIRA_VAL_NIL) {
         length = p->as.table->array_len;
     } else {
         return 0;
@@ -418,6 +453,14 @@ static void element(Asm *a, long key, size_t miss[3]) {
     B(a, "\x48\x03"); mem(a, RCX, RAX, (long)offsetof(LiraTable, array));
 }
 
+/* Jumps when the element at rcx is nil. */
+static size_t if_nil_item(Asm *a) {
+    put8(a, 0x83u);
+    mem(a, 7, RCX, 0); /* cmp dword [rcx], NIL */
+    put8(a, LIRA_VAL_NIL);
+    return jump(a, CC_E);
+}
+
 typedef char value_is_16_bytes[sizeof(LiraValue) == 16 ? 1 : -1];
 
 /* mov arg0, r12 (the context) */
@@ -576,8 +619,11 @@ static int translate(Asm *a, const LiraProto *p, size_t i) {
             B(a, "\x20\xC8");     /* and al, cl */
             done = jump(a, -1);
             link_all(a, other, 2u);
-            lea_slot(a, ARG0, under);
+            context_arg(a);
+            lea_slot(a, ARG1, under);
             CALL(a, helper_equal);
+            B(a, "\x83\xF8\x02"); /* cmp eax, 2: __eq */
+            jump_to(a, CC_E, i, 1);
             link_here(a, done);
             if (op == OP_NE) B(a, "\x34\x01"); /* xor al, 1 */
             use_bool(a, p, i, under);
@@ -659,31 +705,34 @@ static int translate(Asm *a, const LiraProto *p, size_t i) {
             return 1;
         }
         case OP_GETINDEX: {
-            size_t slow[5], done;
+            size_t slow[6], done;
             slow[0] = unless_type(a, under, LIRA_VAL_TABLE);
             slow[1] = unless_type(a, top, LIRA_VAL_NUMBER);
             load64(a, RAX, RBX, num_at(under));
             element(a, top, slow + 2);
+            slow[5] = if_nil_item(a);
             copy(a, RBX, slot_at(under), RCX, 0);
             done = jump(a, -1);
-            link_all(a, slow, 5u);
-            lea_slot(a, ARG0, under);
+            link_all(a, slow, 6u);
+            context_arg(a);
+            lea_slot(a, ARG1, under);
             CALL(a, helper_getindex);
             exit_if_zero(a, i);
             link_here(a, done);
             return 1;
         }
         case OP_SETINDEX: { /* value object key */
-            size_t slow[6], done;
+            size_t slow[7], done;
             slow[0] = unless_type(a, under, LIRA_VAL_TABLE);
             slow[1] = unless_type(a, top, LIRA_VAL_NUMBER);
             cmp_type(a, depth - 3, LIRA_VAL_NIL); /* nil shrinks the array */
             slow[2] = jump(a, CC_E);
             load64(a, RAX, RBX, num_at(under));
             element(a, top, slow + 3);
+            slow[6] = if_nil_item(a);
             copy(a, RCX, 0, RBX, slot_at(depth - 3));
             done = jump(a, -1);
-            link_all(a, slow, 6u);
+            link_all(a, slow, 7u);
             context_arg(a);
             lea_slot(a, ARG1, depth);
             CALL(a, helper_setindex);
@@ -702,9 +751,11 @@ static int translate(Asm *a, const LiraProto *p, size_t i) {
                 done = jump(a, -1);
                 link_all(a, miss, 3u);
             }
-            lea_slot(a, ARG0, top);
-            mov_imm64(a, ARG1, (uint64_t)(uintptr_t)&p->constants[arg]);
-            CALL(a, helper_getfield); /* cannot fail: it is a table */
+            context_arg(a);
+            lea_slot(a, ARG1, top);
+            mov_imm64(a, ARG2, (uint64_t)(uintptr_t)&p->constants[arg]);
+            CALL(a, helper_getfield);
+            exit_if_zero(a, i);
             if (key->interned) {
                 link_here(a, done);
             }
@@ -792,7 +843,8 @@ static int translate(Asm *a, const LiraProto *p, size_t i) {
             return 1;
         }
         case OP_LEN:
-            lea_slot(a, ARG0, top);
+            context_arg(a);
+            lea_slot(a, ARG1, top);
             CALL(a, helper_len);
             exit_if_zero(a, i);
             return 1;

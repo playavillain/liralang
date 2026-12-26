@@ -104,6 +104,17 @@ static int place(LiraValue *dst, const LiraValue *src, int n, int want) {
 static int precall(LiraInterpreter *vm, size_t func, int nargs, int want,
                    LiraLoc loc, int *count) {
     LiraValue *callee = &vm->stack[func];
+    if (callee->type == LIRA_VAL_TABLE && lira_is_callable(vm, *callee)) {
+        /* __call: the table becomes the handler's first argument. */
+        if (func + (size_t)nargs + 2u + LIRA_STACK_MARGIN > LIRA_STACK_SIZE) {
+            lira_interp_error_at(vm, loc, "stack overflow");
+            return 0;
+        }
+        memmove(callee + 1, callee,
+                ((size_t)nargs + 1u) * sizeof(LiraValue));
+        *callee = lira_meta_of(vm, callee[1], LIRA_MM_CALL);
+        nargs++;
+    }
     if (callee->type == LIRA_VAL_CLOSURE && callee->as.closure->proto) {
         /* Protos are owned by the interpreter, never const. */
         LiraProto *proto = (LiraProto *)callee->as.closure->proto;
@@ -180,6 +191,13 @@ static int precall(LiraInterpreter *vm, size_t func, int nargs, int want,
     return 0;
 }
 
+/* object[key] after a raw miss on a table with a metatable. */
+static int index_miss(LiraInterpreter *vm, LiraValue object, LiraValue key,
+                      LiraLoc loc, LiraValue *value) {
+    return lira_meta_lookup(vm, object.as.table, key, value) ||
+           lira_meta_index(vm, object, key, loc, value);
+}
+
 /* Runs frames until only `entry` of them remain. */
 static int execute(LiraInterpreter *vm, int entry) {
     LiraFrame *frame;
@@ -213,9 +231,16 @@ static int execute(LiraInterpreter *vm, int entry) {
         lira_interp_error_at(vm, LOC, __VA_ARGS__); \
         return 0;                                   \
     } while (0)
-#define NOT_NUMBER(v) \
-    THROW("attempt to perform arithmetic on a %s value", \
-          lira_value_type_name((v).type))
+/* Runs something that may call Lira code (a metamethod). */
+#define META(call)              \
+    do {                        \
+        SYNC();                 \
+        if (!(call)) {          \
+            return 0;           \
+        }                       \
+        NATIVE();               \
+    } while (0)
+#define HAS_META(v) ((v).type == LIRA_VAL_TABLE && (v).as.table->meta)
 #define SET_NUMBER(dst, n)         \
     do {                           \
         double result_ = (n);      \
@@ -228,20 +253,29 @@ static int execute(LiraInterpreter *vm, int entry) {
         (dst).type = LIRA_VAL_BOOL; \
         (dst).as.boolean = result_; \
     } while (0)
-#define ARITH(expression)                                        \
+#define ARITH(event, expression)                                 \
     do {                                                         \
         double a, b;                                             \
-        if (top[-2].type != LIRA_VAL_NUMBER) NOT_NUMBER(top[-2]); \
-        if (top[-1].type != LIRA_VAL_NUMBER) NOT_NUMBER(top[-1]); \
+        if (top[-2].type != LIRA_VAL_NUMBER ||                   \
+            top[-1].type != LIRA_VAL_NUMBER) {                   \
+            META(lira_meta_arith(vm, event, top[-2], top[-1], LOC, \
+                                 &top[-2]));                     \
+            top--;                                               \
+            break;                                               \
+        }                                                        \
         a = top[-2].as.number;                                   \
         b = top[-1].as.number;                                   \
         top--;                                                   \
         SET_NUMBER(top[-1], expression);                         \
     } while (0)
-#define ARITH_K(expression)                                      \
+#define ARITH_K(event, expression)                               \
     do {                                                         \
         double a, b = k[LIRA_ARG(instr)].as.number;              \
-        if (top[-1].type != LIRA_VAL_NUMBER) NOT_NUMBER(top[-1]); \
+        if (top[-1].type != LIRA_VAL_NUMBER) {                   \
+            META(lira_meta_arith(vm, event, top[-1],             \
+                                 k[LIRA_ARG(instr)], LOC, &top[-1])); \
+            break;                                               \
+        }                                                        \
         a = top[-1].as.number;                                   \
         SET_NUMBER(top[-1], expression);                         \
     } while (0)
@@ -264,9 +298,9 @@ static int execute(LiraInterpreter *vm, int entry) {
                 break;                                                  \
             }                                                           \
             SET_BOOL(top[-2], top[-2].as.number cop top[-1].as.number); \
-        } else if (!lira_op_compare(vm, binop, top[-2], top[-1], LOC,   \
-                                    &top[-2])) {                        \
-            return 0;                                                   \
+        } else {                                                        \
+            META(lira_meta_compare(vm, binop, top[-2], top[-1], LOC,    \
+                                   &top[-2]));                          \
         }                                                               \
         top--;                                                          \
     } while (0)
@@ -280,9 +314,9 @@ static int execute(LiraInterpreter *vm, int entry) {
             }                                                          \
             SET_BOOL(top[-1],                                          \
                      top[-1].as.number cop k[LIRA_ARG(instr)].as.number); \
-        } else if (!lira_op_compare(vm, binop, top[-1],                \
-                                    k[LIRA_ARG(instr)], LOC, &top[-1])) { \
-            return 0;                                                  \
+        } else {                                                       \
+            META(lira_meta_compare(vm, binop, top[-1],                 \
+                                   k[LIRA_ARG(instr)], LOC, &top[-1])); \
         }                                                              \
     } while (0)
 
@@ -385,7 +419,7 @@ static int execute(LiraInterpreter *vm, int entry) {
                 if (top[-2].type == LIRA_VAL_TABLE) {
                     const LiraValue *item =
                         lira_table_item(top[-2].as.table, top[-1]);
-                    if (item) {
+                    if (item && item->type != LIRA_VAL_NIL) {
                         top--;
                         top[-1] = *item;
                         break;
@@ -399,17 +433,26 @@ static int execute(LiraInterpreter *vm, int entry) {
                 if (!lira_table_get(table, top[-1], &value)) {
                     value = lira_value_nil();
                 }
+                if (value.type == LIRA_VAL_NIL && HAS_META(top[-2])) {
+                    META(index_miss(vm, top[-2], top[-1], LOC, &value));
+                }
                 top--;
                 top[-1] = value;
                 break;
             }
             case OP_GETFIELD: {
                 const LiraTable *table = lira_indexable(vm, top[-1]);
+                LiraValue value;
                 if (!table) {
                     THROW("attempt to index a %s value",
                           lira_value_type_name(top[-1].type));
                 }
-                top[-1] = lira_table_read_field(table, k[LIRA_ARG(instr)]);
+                value = lira_table_read_field(table, k[LIRA_ARG(instr)]);
+                if (value.type == LIRA_VAL_NIL && HAS_META(top[-1])) {
+                    META(index_miss(vm, top[-1], k[LIRA_ARG(instr)], LOC,
+                                    &value));
+                }
+                top[-1] = value;
                 break;
             }
             case OP_SETINDEX: /* value object key */
@@ -420,11 +463,19 @@ static int execute(LiraInterpreter *vm, int entry) {
                 {
                     LiraValue *item =
                         lira_table_item(top[-2].as.table, top[-1]);
-                    if (item && top[-3].type != LIRA_VAL_NIL) {
+                    if (item && top[-3].type != LIRA_VAL_NIL &&
+                        (item->type != LIRA_VAL_NIL ||
+                         !top[-2].as.table->meta)) {
                         *item = top[-3];
                         top -= 3;
                         break;
                     }
+                }
+                if (top[-2].as.table->meta) {
+                    META(lira_meta_newindex(vm, top[-2], top[-1], top[-3],
+                                            LOC));
+                    top -= 3;
+                    break;
                 }
                 if (is_bad_key(vm, top[-1], LOC)) return 0;
                 SYNC();
@@ -441,10 +492,16 @@ static int execute(LiraInterpreter *vm, int entry) {
                 }
                 if (!lira_table_update_field(top[-1].as.table,
                                              k[LIRA_ARG(instr)], top[-2])) {
-                    SYNC();
-                    if (!lira_table_set(&vm->gc, top[-1].as.table,
-                                        k[LIRA_ARG(instr)], top[-2])) {
-                        THROW("out of memory");
+                    if (top[-1].as.table->meta) {
+                        META(lira_meta_newindex(vm, top[-1],
+                                                k[LIRA_ARG(instr)], top[-2],
+                                                LOC));
+                    } else {
+                        SYNC();
+                        if (!lira_table_set(&vm->gc, top[-1].as.table,
+                                            k[LIRA_ARG(instr)], top[-2])) {
+                            THROW("out of memory");
+                        }
                     }
                 }
                 top -= 2;
@@ -458,24 +515,29 @@ static int execute(LiraInterpreter *vm, int entry) {
                 top[0] = top[-1];
                 top[-1] = lira_table_read_field(table, k[LIRA_ARG(instr)]);
                 top++;
+                if (top[-2].type == LIRA_VAL_NIL && HAS_META(top[-1])) {
+                    META(index_miss(vm, top[-1], k[LIRA_ARG(instr)], LOC,
+                                    &top[-2]));
+                }
                 break;
             }
-            case OP_ADD: ARITH(a + b); break;
-            case OP_SUB: ARITH(a - b); break;
-            case OP_MUL: ARITH(a * b); break;
-            case OP_DIV: ARITH(a / b); break;
-            case OP_IDIV: ARITH(floor(a / b)); break;
-            case OP_MOD: ARITH(lira_mod(a, b)); break;
-            case OP_POW: ARITH(pow(a, b)); break;
-            case OP_ADDK: ARITH_K(a + b); break;
-            case OP_SUBK: ARITH_K(a - b); break;
-            case OP_MULK: ARITH_K(a * b); break;
-            case OP_MODK: ARITH_K(lira_mod(a, b)); break;
+            case OP_ADD: ARITH(LIRA_MM_ADD, a + b); break;
+            case OP_SUB: ARITH(LIRA_MM_SUB, a - b); break;
+            case OP_MUL: ARITH(LIRA_MM_MUL, a * b); break;
+            case OP_DIV: ARITH(LIRA_MM_DIV, a / b); break;
+            case OP_IDIV: ARITH(LIRA_MM_IDIV, floor(a / b)); break;
+            case OP_MOD: ARITH(LIRA_MM_MOD, lira_mod(a, b)); break;
+            case OP_POW: ARITH(LIRA_MM_POW, pow(a, b)); break;
+            case OP_ADDK: ARITH_K(LIRA_MM_ADD, a + b); break;
+            case OP_SUBK: ARITH_K(LIRA_MM_SUB, a - b); break;
+            case OP_MULK: ARITH_K(LIRA_MM_MUL, a * b); break;
+            case OP_MODK: ARITH_K(LIRA_MM_MOD, lira_mod(a, b)); break;
             case OP_CONCAT:
                 SYNC(); /* both operands stay on the stack while allocating */
-                if (!lira_op_concat(vm, top[-2], top[-1], LOC, &top[-2])) {
+                if (!lira_meta_concat(vm, top[-2], top[-1], LOC, &top[-2])) {
                     return 0;
                 }
+                NATIVE();
                 top--;
                 break;
             case OP_EQ:
@@ -484,6 +546,11 @@ static int execute(LiraInterpreter *vm, int entry) {
                                     top[-1].type == LIRA_VAL_NUMBER
                                 ? top[-2].as.number == top[-1].as.number
                                 : lira_value_equal(top[-2], top[-1]);
+                if (!equal && top[-2].type == LIRA_VAL_TABLE &&
+                    top[-1].type == LIRA_VAL_TABLE &&
+                    (top[-2].as.table->meta || top[-1].as.table->meta)) {
+                    META(lira_meta_equal(vm, top[-2], top[-1], LOC, &equal));
+                }
                 if (LIRA_OPCODE(instr) == OP_NE) {
                     equal = !equal;
                 }
@@ -504,7 +571,11 @@ static int execute(LiraInterpreter *vm, int entry) {
             case OP_GTK: COMPARE_K(LIRA_BINOP_GT, >); break;
             case OP_GEK: COMPARE_K(LIRA_BINOP_GE, >=); break;
             case OP_NEG:
-                if (top[-1].type != LIRA_VAL_NUMBER) NOT_NUMBER(top[-1]);
+                if (top[-1].type != LIRA_VAL_NUMBER) {
+                    META(lira_meta_arith(vm, LIRA_MM_UNM, top[-1], top[-1],
+                                         LOC, &top[-1]));
+                    break;
+                }
                 top[-1].as.number = -top[-1].as.number;
                 break;
             case OP_NOT:
@@ -516,6 +587,17 @@ static int execute(LiraInterpreter *vm, int entry) {
                 } else if (top[-1].type == LIRA_VAL_BUFFER) {
                     SET_NUMBER(top[-1], (double)top[-1].as.buffer->length);
                 } else if (top[-1].type == LIRA_VAL_TABLE) {
+                    if (top[-1].as.table->meta) {
+                        LiraValue handler =
+                            lira_meta_of(vm, top[-1], LIRA_MM_LEN);
+                        if (handler.type != LIRA_VAL_NIL) {
+                            LiraValue args[2];
+                            args[0] = args[1] = top[-1];
+                            META(lira_meta_call(vm, handler, args, 2, LOC,
+                                                &top[-1]));
+                            break;
+                        }
+                    }
                     SET_NUMBER(top[-1],
                                (double)top[-1].as.table->array_len);
                 } else {
@@ -682,9 +764,26 @@ static int execute(LiraInterpreter *vm, int entry) {
             }
             case OP_TFORPREP: {
                 LiraValue *slot = slots + LIRA_ARG(instr);
+                /* A table is walked with pairs(), unless it is callable and
+                 * has no __pairs: then it is the iterator. */
+                if (slot->type == LIRA_VAL_TABLE &&
+                    lira_is_callable(vm, *slot) &&
+                    lira_meta_of(vm, *slot, LIRA_MM_PAIRS).type ==
+                        LIRA_VAL_NIL) {
+                    break;
+                }
                 if (slot->type == LIRA_VAL_TABLE) {
                     SYNC();
-                    if (!lira_lib_pairs(vm, slot)) THROW("out of memory");
+                    if (!lira_lib_pairs(vm, slot)) {
+                        if (vm->error->line == 0) {
+                            LiraLoc at = LOC;
+                            vm->error->line = at.line;
+                            vm->error->column = at.column;
+                            lira_vm_error_source(vm);
+                        }
+                        return 0;
+                    }
+                    NATIVE();
                 } else if (slot->type != LIRA_VAL_CLOSURE &&
                            slot->type != LIRA_VAL_CFUNC &&
                            slot->type != LIRA_VAL_NATIVE) {

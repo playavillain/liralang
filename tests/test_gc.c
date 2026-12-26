@@ -567,6 +567,31 @@ static void test_gc_table_churn(void) {
     fixture_free(&f);
 }
 
+/* A metatable reachable only through its table survives collections, and so
+ * do metamethods that allocate while the operands are live. */
+static void test_gc_metatables(void) {
+    InterpFixture f;
+
+    if (!fixture_init(&f)) {
+        CHECK(0);
+        return;
+    }
+    RUN_OK(&f,
+           "kept = setmetatable({}, {__index = {greet = 'hi' .. '!'},\n"
+           "  __add = function(a, b) return {'x' .. 'y'} end,\n"
+           "  __newindex = function(t, k, v) rawset(t, k, {v}) end})\n");
+    lira_interp_collect_garbage(f.interp);
+    RUN_OK(&f,
+           "for i = 1, 2000 do\n"
+           "  local made = kept + i\n"
+           "  assert(made[1] == 'xy' and kept.greet == 'hi!')\n"
+           "  kept['k' .. i] = 'v' .. i\n"
+           "  assert(kept['k' .. i][1] == 'v' .. i)\n"
+           "  kept['k' .. i] = nil\n"
+           "end\n");
+    fixture_free(&f);
+}
+
 int main(void) {
     test_direct_table_api();
     test_direct_gc_and_marking();
@@ -574,5 +599,6 @@ int main(void) {
     test_gc_cycles_and_globals();
     test_gc_closures_and_calls();
     test_gc_table_churn();
+    test_gc_metatables();
     return test_summary("test_gc");
 }

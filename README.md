@@ -28,6 +28,7 @@ end
 ## Features
 
 - Functions and closures, tables, method calls, multiple returns, varargs
+- Metatables and metamethods, as in Lua
 - Compound assignment (`+=`, `..=`, …), `continue`, `!=`
 - Bytecode VM with a JIT for hot code on x86_64 (Windows and System V)
 - Standard library: `math`, `string`, `table`, `os`, `file`, `bit`
@@ -36,8 +37,8 @@ end
 - Calling C libraries (`.dll`, `.so`) with `ffi`
 - Non-blocking keyboard input and millisecond timers
 
-Not supported: metatables, coroutines, string patterns, `goto` and bitwise
-operators (use `bit`).
+Not supported: coroutines, string patterns, `goto` and bitwise operators (use
+`bit`).
 
 The full reference is in [LIBRARY.md](LIBRARY.md).
 

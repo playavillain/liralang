@@ -56,6 +56,9 @@ static void gc_mark_children(LiraGCState *gc, LiraGC *object) {
         case LIRA_GC_TABLE: {
             LiraTable *table = (LiraTable *)object;
             size_t i;
+            if (table->meta) {
+                lira_gc_mark_object(gc, &table->meta->gc);
+            }
             for (i = 0; i < table->array_len; i++) {
                 lira_gc_mark_value(gc, table->array[i]);
             }

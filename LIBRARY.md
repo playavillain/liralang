@@ -159,6 +159,27 @@ fn(nil, "Text", "Title", 0)
 - Structures by value and C-to-Lira callbacks are not supported.
 - x86_64 only (Windows x64 and System V).
 
+## Metatables
+
+`setmetatable`, `getmetatable`, `rawget`, `rawset`, `rawequal` and `rawlen`
+work as in Lua 5.4. Metamethods: `__index`, `__newindex`, `__call`,
+`__tostring`, `__len`, `__eq`, `__lt`, `__le`, `__concat`, `__add`, `__sub`,
+`__mul`, `__div`, `__idiv`, `__mod`, `__pow`, `__unm`, `__pairs` and
+`__metatable`. A class looks as it does in Lua:
+
+```lua
+local Enemy = {}
+Enemy.__index = Enemy
+function Enemy.new(hp) return setmetatable({hp = hp}, Enemy) end
+function Enemy:hit(damage) self.hp -= damage end
+```
+
+Differences from Lua: only tables have metatables; `__gc`, `__close`, `__mode`
+and `__name` are not supported; `table.*` functions read and write lists
+directly, without metamethods; a metamethod that keeps triggering another one
+stops with "stack overflow" after about 150 levels. Not available under
+`--tree`.
+
 ## Language extensions over the core
 
 - multiple returns, `...`, `for ... in`;
@@ -171,5 +192,4 @@ normal mode and with the JIT, but not under `--tree`.
 
 ## Missing compared with Lua
 
-Metatables, coroutines, string patterns, `goto` and bitwise operators (use
-`bit`).
+Coroutines, string patterns, `goto` and bitwise operators (use `bit`).

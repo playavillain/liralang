@@ -1232,6 +1232,129 @@ static void test_fast_paths(void) {
         "22\n");
 }
 
+/* Metatables need the VM: setmetatable refuses to run under --tree. The JIT
+ * pass compiles everything on entry, so its helpers meet each metamethod. */
+static void test_metatables(void) {
+    if (test_mode == LIRA_EXEC_TREE) {
+        expect_error("local t = setmetatable({}, {})", 1, 23,
+                     "setmetatable is not supported with --tree");
+        return;
+    }
+    /* Classes: methods through __index tables, two levels deep. */
+    expect_output(
+        "local A = {} A.__index = A\n"
+        "function A.new(n) return setmetatable({name = n, hits = 0}, A) end\n"
+        "function A:hit() self.hits = self.hits + 1 return self.name end\n"
+        "local B = setmetatable({}, {__index = A}) B.__index = B\n"
+        "function B:twice() self:hit() return self:hit() end\n"
+        "local b = setmetatable(A.new('bo'), B)\n"
+        "for i = 1, 200 do b:twice() end\n"
+        "print(b:twice(), b.hits, b.nope, rawget(b, 'hit'))\n"
+        "print(getmetatable(b) == B, getmetatable({}), getmetatable('s'))\n",
+        "bo\t402\tnil\tnil\ntrue\tnil\tnil\n");
+    /* __index functions, holes in the array part, raw access. */
+    expect_output(
+        "local p = setmetatable({}, {__index = function(_, k) return k end})\n"
+        "local a = setmetatable({1, 2, 3}, {__index = function() return 'm' "
+        "end})\n"
+        "a[2] = nil\n"
+        "for i = 1, 200 do\n"
+        "  assert(p.x == 'x' and p[i] == i and a[1] == 1 and a[2] == 'm')\n"
+        "end\n"
+        "print(p.field, p[true], a[9], rawget(a, 2), #a)\n",
+        "field\ttrue\tm\tnil\t3\n");
+    /* __newindex is skipped for keys that exist. */
+    expect_output(
+        "local log, store = '', {}\n"
+        "local t = setmetatable({kept = 1}, {__newindex = function(t, k, v)\n"
+        "  log = log .. tostring(k) .. ';' end})\n"
+        "for i = 1, 150 do t.kept = i end\n"
+        "t.a = 1 t[1] = 2 t.kept = nil t.kept = 3\n"
+        "local f = setmetatable({}, {__newindex = store})\n"
+        "for i = 1, 150 do f['k' .. i] = i f[i] = i end\n"
+        "local h = {1, 2, 3} setmetatable(h, {__newindex = function(t, k, v)\n"
+        "  log = log .. 'h' .. k rawset(t, k, v) end})\n"
+        "h[2] = nil h[2] = 5\n"
+        "print(log, store.k150, #store, rawget(f, 1), h[2])\n",
+        "a;1;kept;h2\t150\t150\tnil\t5\n");
+    /* Operators, on either side. */
+    expect_output(
+        "local V = {}\n"
+        "local function v(x) return setmetatable({x = x}, V) end\n"
+        "local function x(a) if type(a) ~= 'table' then return a end "
+        "return a.x end\n"
+        "V.__add = function(a, b) return v(x(a) + x(b)) end\n"
+        "V.__sub = function(a, b) return v(x(a) - x(b)) end\n"
+        "V.__mul = function(a, b) return v(x(a) * x(b)) end\n"
+        "V.__div = function(a, b) return v(x(a) / x(b)) end\n"
+        "V.__mod = function(a, b) return v(x(a) % x(b)) end\n"
+        "V.__idiv = function(a, b) return v(x(a) // x(b)) end\n"
+        "V.__pow = function(a, b) return v(x(a) ^ x(b)) end\n"
+        "V.__unm = function(a) return v(-a.x) end\n"
+        "V.__len = function(a) return a.x end\n"
+        "V.__eq = function(a, b) return a.x == b.x end\n"
+        "V.__lt = function(a, b) return x(a) < x(b) end\n"
+        "V.__le = function(a, b) return x(a) <= x(b) end\n"
+        "V.__concat = function(a, b) return 'c' .. x(a) .. x(b) end\n"
+        "local s = v(0)\n"
+        "for i = 1, 300 do s = s + 1 end\n"
+        "print((s - 1).x, (1000 - s).x, (s * 2).x, (s / 3).x, (s % 7).x)\n"
+        "print((s // 7).x, (v(2) ^ 3).x, (-s).x, #s, s .. 'z', 1 .. s)\n"
+        "local a, b, n = v(1), v(1), 0\n"
+        "for i = 1, 300 do\n"
+        "  if a == b then n = n + 1 end\n"
+        "  if a ~= b or a < b or a > b then n = n + 1000 end\n"
+        "  if a <= b and a >= b and a < 2 and a > 0 then n = n + 1 end\n"
+        "end\n"
+        "print(n, a == 1, rawequal(a, b), a == a)\n",
+        "299\t700\t600\t100\t6\n42\t8\t-300\t300\tc300z\tc1300\n"
+        "600\tfalse\tfalse\ttrue\n");
+    /* __call, __tostring, __pairs, __metatable, ipairs with __index. */
+    expect_output(
+        "local c = setmetatable({n = 10}, {\n"
+        "  __call = function(self, a, b) return self.n + (a or 0), b end,\n"
+        "  __tostring = function(self) return 'C' .. self.n end})\n"
+        "for i = 1, 200 do assert(c(i) == 10 + i) end\n"
+        "print(c(), c(1, 2))\n"
+        "print(c, tostring(c), string.format('%s|%4s', c, c), pcall(c, 5))\n"
+        "local locked = setmetatable({}, {__metatable = 'no'})\n"
+        "print(getmetatable(locked), pcall(setmetatable, locked, {}))\n"
+        "local p = setmetatable({}, {__pairs = function(t)\n"
+        "  return function(_, k) if not k then return 1, 'one' end end, t end})\n"
+        "for k, v in pairs(p) do print(k, v) end\n"
+        "for k, v in p do print(k, v) end\n"
+        "local q = setmetatable({}, {__index = function(_, i)\n"
+        "  if i < 3 then return i * 11 end end})\n"
+        "for i, v in ipairs(q) do write(i, ':', v, ' ') end\n"
+        "local n = 0\n"
+        "local step = setmetatable({}, {__call = function()\n"
+        "  n = n + 1 if n < 4 then return n end end})\n"
+        "for i in step do write(i) end\n"
+        "print(rawlen({1, 2}), rawlen('abc'))\n",
+        "10\t11\t2\nC10\tC10\tC10| C10\ttrue\t15\tnil\n"
+        "no\tfalse\tcannot change a protected metatable\n"
+        "1\tone\n1\tone\n1:11 2:22 1232\t3\n");
+    /* Errors point at the instruction that needed the metamethod. */
+    expect_error("local t = setmetatable({}, {}) print(t + 1)", 1, 40,
+                 "attempt to perform arithmetic on a table value");
+    expect_error("local t = setmetatable({}, {}) print(t < t)", 1, 40,
+                 "attempt to compare table with table");
+    expect_error("local t = setmetatable({}, {__add = 5}) print(t + 1)", 1, 49,
+                 "attempt to call a number value");
+    expect_error("local t = {} setmetatable(t, {__index = t}) print(t.x)", 1,
+                 52, "'__index' chain is too long");
+    expect_error("local t = {} setmetatable(t, {__newindex = t}) t.x = 1", 1,
+                 49, "'__newindex' chain is too long");
+    expect_error("local t = setmetatable({}, {__index = {}}) t[nil] = 1", 1,
+                 45, "table index is nil");
+    expect_error("local t = {} setmetatable(t, {__index = function(_, k)\n"
+                 "  return t[k] end}) print(t.x)",
+                 2, 11, "stack overflow");
+    expect_error("local t = setmetatable({}, {__add = function()\n"
+                 "  local z z.x = 1 end})\nfor i = 1, 3 do print(t + i) end",
+                 2, 12, "attempt to index a nil value");
+}
+
 /* Guards against the JIT silently never being used. */
 static void test_jit_compiles_hot_code(void) {
     LiraArena arena;
@@ -1538,6 +1661,7 @@ int main(void) {
         test_closure_survives_error();
         test_native_paths();
         test_fast_paths();
+        test_metatables();
         test_language_additions();
         test_os_realtime();
         test_buffer();

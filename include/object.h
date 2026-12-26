@@ -36,6 +36,7 @@ struct LiraTable {
     size_t entry_count; /* alive entries */
     size_t entry_used;  /* alive + tombstones */
     size_t entry_cap;
+    LiraTable *meta;    /* metatable, or NULL */
 };
 
 #define LIRA_BUFFER_LIMIT ((size_t)1 << 28) /* 256 MiB */

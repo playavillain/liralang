@@ -169,6 +169,26 @@ fn(nil, "Текст", "Заголовок", 0)
 Примеры: `examples/ffi_msgbox.lira`, `examples/ffi_window.lira` (окно и
 OpenGL).
 
+## Метатаблицы
+
+`setmetatable`, `getmetatable`, `rawget`, `rawset`, `rawequal` и `rawlen`
+работают как в Lua 5.4. Метаметоды: `__index`, `__newindex`, `__call`,
+`__tostring`, `__len`, `__eq`, `__lt`, `__le`, `__concat`, `__add`, `__sub`,
+`__mul`, `__div`, `__idiv`, `__mod`, `__pow`, `__unm`, `__pairs` и
+`__metatable`. Класс пишется так же, как в Lua:
+
+```lua
+local Enemy = {}
+Enemy.__index = Enemy
+function Enemy.new(hp) return setmetatable({hp = hp}, Enemy) end
+function Enemy:hit(damage) self.hp -= damage end
+```
+
+Отличия от Lua: метатаблицы есть только у таблиц; `__gc`, `__close`, `__mode`
+и `__name` не поддерживаются; функции `table.*` читают и пишут список напрямую,
+без метаметодов; цепочка метаметодов, вызывающих друг друга, обрывается с
+ошибкой "stack overflow" примерно на 150 уровнях. Под `--tree` не работают.
+
 ## Расширения языка
 
 - множественные возвраты, `...`, `for ... in`;
@@ -181,5 +201,4 @@ OpenGL).
 
 ## Чего ещё нет по сравнению с Lua
 
-Метатаблиц, корутин, шаблонов строк, `goto` и побитовых операторов (вместо
-операторов есть `bit`).
+Корутин, шаблонов строк, `goto` и побитовых операторов (вместо них есть `bit`).
