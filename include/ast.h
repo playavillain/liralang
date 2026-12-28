@@ -13,6 +13,7 @@ typedef struct LiraNameList LiraNameList;
 typedef struct LiraTableField LiraTableField;
 typedef struct LiraIfBranch LiraIfBranch;
 typedef struct LiraFunctionExpr LiraFunctionExpr;
+typedef struct LiraClassMember LiraClassMember;
 
 typedef struct {
     int line;
@@ -82,7 +83,8 @@ typedef enum {
     LIRA_STMT_RETURN,
     LIRA_STMT_BREAK,
     LIRA_STMT_CONTINUE,
-    LIRA_STMT_COMPOUND
+    LIRA_STMT_COMPOUND,
+    LIRA_STMT_CLASS
 } LiraStmtKind;
 
 typedef struct {
@@ -251,6 +253,23 @@ typedef struct {
     LiraBinaryOp op;
 } LiraCompoundStmt;
 
+/* A method or a field default in a class body: exactly one of the two is set.
+ * Methods already have `self` as their first parameter. */
+struct LiraClassMember {
+    const char *name;
+    LiraFunctionExpr *method;
+    LiraExpr *value;
+    LiraLoc loc;
+    LiraClassMember *next;
+};
+
+typedef struct {
+    const char *name;
+    LiraExpr *parent; /* NULL when the class has none */
+    LiraClassMember *members;
+    int is_local;
+} LiraClassStmt;
+
 struct LiraStmt {
     LiraStmtKind kind;
     LiraLoc loc;
@@ -268,6 +287,7 @@ struct LiraStmt {
         LiraFunctionStmt function_stmt;
         LiraReturnStmt return_stmt;
         LiraCompoundStmt compound;
+        LiraClassStmt class_stmt;
     } as;
 };
 

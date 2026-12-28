@@ -1,0 +1,19 @@
+-- classes: construction, inheritance, field defaults and super calls
+class Entity
+  alive = true
+  function init(x, y) self.x = x self.y = y end
+  function move(dx) self.x += dx end
+end
+
+class Enemy : Entity
+  hp = 100
+  function move(dx) super.move(dx) self.hp -= 1 end
+end
+
+local total = 0
+for i = 1, 200000 do
+  local e = Enemy(i, 2)
+  for _ = 1, 5 do e:move(1) end
+  total += e.x + e.hp
+end
+print(total)

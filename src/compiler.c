@@ -8,9 +8,13 @@
 #include "interp_internal.h"
 #include "jit.h"
 
+/* What a local named `super` stands for. */
+enum { NOT_SUPER, SUPER_PARENT, SUPER_NONE };
+
 typedef struct {
     const char *name; /* NULL for hidden loop slots */
     int captured;
+    int super_kind;
 } Local;
 
 typedef struct Loop {
@@ -219,6 +223,7 @@ static void declare_local(FuncState *fs, const char *name) {
              fs->local_count + 1u, sizeof *fs->locals)) {
         fs->locals[fs->local_count].name = name;
         fs->locals[fs->local_count].captured = 0;
+        fs->locals[fs->local_count].super_kind = NOT_SUPER;
         fs->local_count++;
     }
 }
@@ -298,8 +303,25 @@ static size_t global_slot(FuncState *fs, const char *name) {
     return globals->count - 1u;
 }
 
+/* Whether `name` here means the `super` of an enclosing class. */
+static int super_kind(const FuncState *fs, const char *name) {
+    size_t slot;
+    if (strcmp(name, "super") != 0) {
+        return NOT_SUPER;
+    }
+    for (; fs; fs = fs->parent) {
+        if (find_local(fs, name, &slot)) {
+            return fs->locals[slot].super_kind;
+        }
+    }
+    return NOT_SUPER;
+}
+
 static void load_name(FuncState *fs, const char *name, LiraLoc loc) {
     size_t index;
+    if (super_kind(fs, name) == SUPER_NONE) {
+        fail(fs, loc, "'super' used in a class that has no parent");
+    }
     if (find_local(fs, name, &index)) {
         emit(fs, OP_GETLOCAL, index, 1, loc);
     } else if (find_upvalue(fs, name, &index)) {
@@ -311,6 +333,9 @@ static void load_name(FuncState *fs, const char *name, LiraLoc loc) {
 
 static void store_name(FuncState *fs, const char *name, LiraLoc loc) {
     size_t index;
+    if (super_kind(fs, name) != NOT_SUPER) {
+        fail(fs, loc, "cannot assign to 'super'");
+    }
     if (find_local(fs, name, &index)) {
         emit(fs, OP_SETLOCAL, index, -1, loc);
     } else if (find_upvalue(fs, name, &index)) {
@@ -329,6 +354,9 @@ static int is_multi(const LiraExpr *expr);
 static void compile_multi(FuncState *fs, const LiraExpr *expr, int results);
 static void compile_function(FuncState *fs, const LiraFunctionExpr *fn,
                              const char *name, LiraLoc loc);
+static int open_function(FuncState *fs, FuncState *child, const char *name,
+                         LiraLoc loc);
+static void close_function(FuncState *fs, FuncState *child, LiraLoc loc);
 
 static const LiraExpr *strip_parens(const LiraExpr *expr) {
     while (expr->kind == LIRA_EXPR_PAREN) {
@@ -423,6 +451,46 @@ static void compile_table(FuncState *fs, const LiraExpr *expr) {
 static int compile_list(FuncState *fs, const LiraExprList *list, int wanted,
                         LiraLoc loc);
 
+static int is_super(const FuncState *fs, const LiraExpr *expr) {
+    return expr->kind == LIRA_EXPR_NAME &&
+           super_kind(fs, expr->as.name) != NOT_SUPER;
+}
+
+/* `super.name(...)` and `super:name(...)` call the parent's method on the
+ * current `self`. Pushes the function and `self` and returns 1 for those. */
+static int compile_super_method(FuncState *fs, const LiraExpr *expr) {
+    const LiraExpr *object;
+    size_t name;
+    if (expr->kind == LIRA_EXPR_METHOD_CALL) {
+        object = expr->as.method_call.object;
+        if (!is_super(fs, object)) {
+            return 0;
+        }
+        name = name_constant(fs, expr->as.method_call.method);
+    } else {
+        const LiraExpr *callee = expr->as.call.callee;
+        const LiraExpr *key;
+        if (is_super(fs, callee)) {
+            fail(fs, expr->loc, "call the parent's method as super.name(...)");
+            return 0;
+        }
+        if (callee->kind != LIRA_EXPR_INDEX ||
+            !is_super(fs, callee->as.index.object)) {
+            return 0;
+        }
+        key = callee->as.index.key;
+        if (key->kind != LIRA_EXPR_STRING) {
+            return 0;
+        }
+        object = callee->as.index.object;
+        name = string_constant(fs, key->as.string.data, key->as.string.length);
+    }
+    load_name(fs, object->as.name, object->loc);
+    emit(fs, OP_GETFIELD, name, 0, expr->loc);
+    load_name(fs, "self", expr->loc);
+    return 1;
+}
+
 /* Emits a call producing `results` values (-1 = however many it returns). */
 static void compile_call(FuncState *fs, const LiraExpr *expr, int results) {
     size_t slot = fs->depth;
@@ -430,7 +498,10 @@ static void compile_call(FuncState *fs, const LiraExpr *expr, int results) {
     int open;
     size_t count;
     size_t at;
-    if (expr->kind == LIRA_EXPR_METHOD_CALL) {
+    if (compile_super_method(fs, expr)) {
+        args = expr->kind == LIRA_EXPR_METHOD_CALL ? expr->as.method_call.args
+                                                   : expr->as.call.args;
+    } else if (expr->kind == LIRA_EXPR_METHOD_CALL) {
         compile_expr(fs, expr->as.method_call.object);
         emit(fs, OP_SELF, name_constant(fs, expr->as.method_call.method), 1,
              expr->loc);
@@ -839,6 +910,193 @@ static void compile_num_for(FuncState *fs, const LiraStmt *stmt) {
     leave_scope(fs, base, stmt->loc);
 }
 
+/* ---- classes ------------------------------------------------------------- */
+
+/* Starts a function the compiler writes itself; its first parameter is
+ * `self`. */
+static int open_helper(FuncState *fs, FuncState *child, int is_vararg,
+                       LiraLoc loc) {
+    if (!open_function(fs, child, NULL, loc)) {
+        return 0;
+    }
+    declare_local(child, "self");
+    adjust(child, 1);
+    child->proto->param_count = 1;
+    child->proto->is_vararg = is_vararg;
+    return 1;
+}
+
+static void call_local(FuncState *fs, size_t slot, int nargs, int open,
+                       LiraLoc loc) {
+    size_t at = emit(fs, OP_CALL, slot, 0, loc);
+    set_bc(fs, at, open ? 0u : (size_t)nargs + 1u, 1u);
+    set_depth(fs, slot);
+}
+
+/* A value that is the same for every instance: it can be copied in. */
+static int is_constant_default(const LiraExpr *expr) {
+    expr = strip_parens(expr);
+    if (expr->kind == LIRA_EXPR_UNARY && expr->as.unary.op == LIRA_UNOP_NEG) {
+        return strip_parens(expr->as.unary.operand)->kind == LIRA_EXPR_NUMBER;
+    }
+    return expr->kind == LIRA_EXPR_NUMBER || expr->kind == LIRA_EXPR_STRING ||
+           expr->kind == LIRA_EXPR_BOOL;
+}
+
+/* Pushes a table of the class's defaults when all are literals, else nil. */
+static void compile_constants(FuncState *fs, const LiraClassStmt *cls,
+                              LiraLoc loc) {
+    const LiraClassMember *member;
+    size_t count = 0;
+    size_t at;
+    for (member = cls->members; member; member = member->next) {
+        if (member->value) {
+            if (!is_constant_default(member->value)) {
+                emit(fs, OP_NIL, 0, 1, loc);
+                return;
+            }
+            count += count < 0xFFFFu;
+        }
+    }
+    at = emit(fs, OP_NEWTABLE, 0, 1, loc);
+    set_bc(fs, at, 0u, count);
+    for (member = cls->members; member; member = member->next) {
+        if (member->value) {
+            compile_expr(fs, member->value);
+            emit(fs, OP_SETNAMED, name_constant(fs, member->name), -1,
+                 member->loc);
+        }
+    }
+}
+
+/* function(self): the parent's defaults, then this class's, set raw. */
+static void compile_defaults(FuncState *fs, const LiraClassStmt *cls,
+                             LiraLoc loc) {
+    FuncState child;
+    const LiraClassMember *member;
+    size_t skip;
+    size_t slot;
+    if (!open_helper(fs, &child, 0, loc)) {
+        return;
+    }
+    load_name(&child, "(inherited)", loc);
+    skip = emit(&child, OP_JUMPIFNOT, 0, -1, loc);
+    slot = child.depth;
+    load_name(&child, "(inherited)", loc);
+    emit(&child, OP_GETLOCAL, 0, 1, loc);
+    call_local(&child, slot, 1, 0, loc);
+    patch_here(&child, skip);
+    emit(&child, OP_GETLOCAL, 0, 1, loc);
+    emit(&child, OP_CHECKTABLE, 0, 0, loc);
+    for (member = cls->members; member; member = member->next) {
+        if (member->value) {
+            compile_expr(&child, member->value);
+            emit(&child, OP_SETNAMED, name_constant(&child, member->name), -1,
+                 member->loc);
+        }
+    }
+    emit(&child, OP_POP, 1u, -1, loc);
+    close_function(fs, &child, loc);
+}
+
+/* function(self, ...): field defaults, then init(self, ...). */
+static void compile_construct(FuncState *fs, LiraLoc loc) {
+    FuncState child;
+    size_t skip;
+    size_t slot;
+    size_t at;
+    if (!open_helper(fs, &child, 1, loc)) {
+        return;
+    }
+    slot = child.depth;
+    load_name(&child, "(defaults)", loc);
+    emit(&child, OP_GETLOCAL, 0, 1, loc);
+    call_local(&child, slot, 1, 0, loc);
+    load_name(&child, "(class)", loc);
+    emit(&child, OP_GETFIELD, name_constant(&child, "init"), 0, loc);
+    declare_local(&child, "(init)");
+    emit(&child, OP_GETLOCAL, 1u, 1, loc);
+    skip = emit(&child, OP_JUMPIFNOT, 0, -1, loc);
+    slot = child.depth;
+    emit(&child, OP_GETLOCAL, 1u, 1, loc);
+    emit(&child, OP_GETLOCAL, 0, 1, loc);
+    at = emit(&child, OP_VARARG, child.depth, 0, loc);
+    set_bc(&child, at, 0u, 0u);
+    set_depth(&child, child.depth + 1u);
+    call_local(&child, slot, 0, 1, loc);
+    patch_here(&child, skip);
+    close_function(fs, &child, loc);
+}
+
+static void compile_class(FuncState *fs, const LiraStmt *stmt) {
+    const LiraClassStmt *cls = &stmt->as.class_stmt;
+    const LiraClassMember *member;
+    LiraLoc loc = stmt->loc;
+    size_t name_slot = fs->local_count;
+    size_t base;
+    size_t class_slot;
+    int has_fields = 0;
+
+    for (member = cls->members; member; member = member->next) {
+        has_fields |= member->value != NULL;
+    }
+    if (cls->is_local) { /* named only after the parent is evaluated */
+        emit(fs, OP_NIL, 0, 1, loc);
+        declare_local(fs, NULL);
+    }
+    base = fs->local_count;
+    if (cls->parent) {
+        compile_expr(fs, cls->parent);
+    } else {
+        emit(fs, OP_NIL, 0, 1, loc);
+    }
+    declare_local(fs, "super");
+    if (*fs->failed) {
+        return;
+    }
+    fs->locals[base].super_kind = cls->parent ? SUPER_PARENT : SUPER_NONE;
+    if (cls->is_local) {
+        fs->locals[name_slot].name = cls->name;
+    }
+    class_slot = fs->local_count;
+    emit(fs, OP_CLASS, cls->parent ? 1u : 0u, 1, loc);
+    declare_local(fs, "(class)");
+    emit(fs, OP_GETLOCAL, class_slot, 1, loc);
+    store_name(fs, cls->name, loc);
+
+    if (has_fields || cls->parent) {
+        size_t defaults_slot;
+        size_t at;
+        if (cls->parent) {
+            emit(fs, OP_GETLOCAL, base, 1, loc);
+            emit(fs, OP_DEFAULTSOF, 0, 0, loc);
+        } else {
+            emit(fs, OP_NIL, 0, 1, loc);
+        }
+        declare_local(fs, "(inherited)");
+        defaults_slot = fs->local_count;
+        if (has_fields) {
+            compile_defaults(fs, cls, loc);
+        } else {
+            load_name(fs, "(inherited)", loc);
+        }
+        declare_local(fs, "(defaults)");
+        compile_construct(fs, loc);
+        compile_constants(fs, cls, loc);
+        at = emit(fs, OP_CLASSINIT, class_slot, -2, loc);
+        set_bc(fs, at, defaults_slot, 0u);
+    }
+    for (member = cls->members; member; member = member->next) {
+        if (member->method) {
+            compile_function(fs, member->method, member->name, member->loc);
+            emit(fs, OP_GETLOCAL, class_slot, 1, member->loc);
+            emit(fs, OP_SETFIELD, name_constant(fs, member->name), -2,
+                 member->loc);
+        }
+    }
+    leave_scope(fs, base, loc);
+}
+
 static void compile_stmt(FuncState *fs, const LiraStmt *stmt) {
     if (*fs->failed) {
         return;
@@ -981,6 +1239,9 @@ static void compile_stmt(FuncState *fs, const LiraStmt *stmt) {
         case LIRA_STMT_COMPOUND:
             compile_compound(fs, stmt);
             return;
+        case LIRA_STMT_CLASS:
+            compile_class(fs, stmt);
+            return;
         case LIRA_STMT_CONTINUE: {
             Loop *loop = fs->loop;
             if (!loop || loop->no_continue) {
@@ -1014,31 +1275,47 @@ static void finish(FuncState *fs) {
     free(fs->upvalue_names);
 }
 
+/* Adds a child prototype to the current function and starts compiling it. */
+static int open_function(FuncState *fs, FuncState *child, const char *name,
+                         LiraLoc loc) {
+    LiraProto *p = fs->proto;
+    memset(child, 0, sizeof *child);
+    child->parent = fs;
+    child->interp = fs->interp;
+    child->failed = fs->failed;
+    child->error = fs->error;
+    child->proto = (LiraProto *)calloc(1u, sizeof(LiraProto));
+    if (!child->proto ||
+        !grow(fs, (void **)&p->children, &p->child_capacity,
+              p->child_count + 1u, sizeof *p->children)) {
+        free(child->proto);
+        fail(fs, loc, "out of memory");
+        return 0;
+    }
+    p->children[p->child_count] = child->proto; /* parent owns it from here */
+    child->proto->source = p->source;
+    if (name) {
+        child->proto->name = copy_text(name, strlen(name));
+        if (!child->proto->name) {
+            fail(fs, loc, "out of memory");
+        }
+    }
+    return 1;
+}
+
+/* Ends the child and pushes its closure in the parent. */
+static void close_function(FuncState *fs, FuncState *child, LiraLoc loc) {
+    set_bc(child, emit(child, OP_RETURN, 0, 0, loc), 1u, 0u);
+    finish(child);
+    emit(fs, OP_CLOSURE, fs->proto->child_count++, 1, loc);
+}
+
 static void compile_function(FuncState *fs, const LiraFunctionExpr *fn,
                              const char *name, LiraLoc loc) {
     FuncState child;
     const LiraNameList *param;
-    LiraProto *p = fs->proto;
-
-    memset(&child, 0, sizeof child);
-    child.parent = fs;
-    child.interp = fs->interp;
-    child.failed = fs->failed;
-    child.error = fs->error;
-    child.proto = (LiraProto *)calloc(1u, sizeof(LiraProto));
-    if (!child.proto ||
-        !grow(fs, (void **)&p->children, &p->child_capacity,
-              p->child_count + 1u, sizeof *p->children)) {
-        free(child.proto);
-        fail(fs, loc, "out of memory");
+    if (!open_function(fs, &child, name, loc)) {
         return;
-    }
-    p->children[p->child_count] = child.proto; /* parent owns it from here */
-    if (name) {
-        child.proto->name = copy_text(name, strlen(name));
-        if (!child.proto->name) {
-            fail(fs, loc, "out of memory");
-        }
     }
     for (param = fn->params; param; param = param->next) {
         declare_local(&child, param->name);
@@ -1046,11 +1323,8 @@ static void compile_function(FuncState *fs, const LiraFunctionExpr *fn,
         child.proto->param_count++;
     }
     child.proto->is_vararg = fn->is_vararg;
-    child.proto->source = fs->proto->source;
     compile_statements(&child, fn->body);
-    set_bc(&child, emit(&child, OP_RETURN, 0, 0, loc), 1u, 0u);
-    finish(&child);
-    emit(fs, OP_CLOSURE, p->child_count++, 1, loc);
+    close_function(fs, &child, loc);
 }
 
 static LiraProto *compile_chunk(LiraInterpreter *interp,

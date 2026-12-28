@@ -361,6 +361,25 @@ static void test_empty_and_misc(void) {
                       ")\n");
 }
 
+static void test_classes(void) {
+    expect_chunk_dump(
+        "class A : m.B hp = 1 function f(n) end end",
+        "(chunk\n  (class A (parent (index (name m) (string \"B\"))) "
+        "(field hp (number 1)) (method f (params self n) (vararg no) "
+        "(block)))\n)\n");
+    expect_parse_error("class A x end", 1, 9, "expected 'function', a field");
+    expect_parse_error("class A function f(self) end end", 1, 18,
+                       "methods receive 'self' automatically");
+    expect_parse_error("class A function __index(k) end end", 1, 18,
+                       "a class manages '__index' itself");
+    expect_parse_error("class A __len = 1 end", 1, 9,
+                       "declare metamethods with 'function'");
+    expect_parse_error("class A x = 1 function x() end end", 1, 15,
+                       "declared twice");
+    expect_parse_error("class A : 1 end", 1, 11, "expected parent class name");
+    expect_parse_error("class A", 1, 8, "class body");
+}
+
 static void test_parse_errors(void) {
     expect_parse_error("local = 1", 1, 7, "expected identifier");
     expect_parse_error("if true then\n  x = 1", 2, 8, "expected 'end'");
@@ -468,6 +487,7 @@ int main(void) {
     test_loops();
     test_functions();
     test_empty_and_misc();
+    test_classes();
     test_parse_errors();
     test_nesting_limit();
     return test_summary("test_parser");

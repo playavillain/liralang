@@ -692,8 +692,22 @@ static LiraNameList *parse_name_list(Parser *p) {
     return p->failed ? NULL : head;
 }
 
+/* `class` is not reserved: it starts a class only before a name, which was
+ * never valid before. */
+static int is_class_statement(Parser *p) {
+    const LiraToken *token = peek_token(p);
+    return token->type == TOK_IDENT && token->length == 5u &&
+           memcmp(token->start, "class", 5u) == 0 &&
+           peek_token_at(p, 1u)->type == TOK_IDENT;
+}
+
+static LiraStmt *parse_class_statement(Parser *p, int is_local);
+
 static LiraStmt *parse_local_statement(Parser *p) {
     const LiraToken *local_tok = advance_token(p);
+    if (is_class_statement(p)) {
+        return parse_class_statement(p, 1);
+    }
     if (match_token(p, TOK_FUNCTION)) {
         const LiraToken *name = expect_token(p, TOK_IDENT, "function name");
         if (!name) {
@@ -771,6 +785,130 @@ static LiraStmt *parse_function_statement(Parser *p) {
     stmt->as.function_stmt.is_method = is_method;
     stmt->as.function_stmt.function = fn;
     return stmt;
+}
+
+static LiraExpr *parse_class_parent(Parser *p) {
+    const LiraToken *name = expect_token(p, TOK_IDENT, "parent class name");
+    LiraExpr *expr;
+    int levels = 0;
+    if (!name) {
+        return NULL;
+    }
+    expr = new_expr(p, LIRA_EXPR_NAME, token_loc(name));
+    expr->as.name = copy_token_text(p, name);
+    while (check_token(p, TOK_DOT)) {
+        const LiraToken *dot = advance_token(p);
+        LiraExpr *key;
+        LiraExpr *index;
+        name = expect_token(p, TOK_IDENT, "name after '.'");
+        if (!name || !enter_level(p)) {
+            return NULL;
+        }
+        levels++;
+        key = new_expr(p, LIRA_EXPR_STRING, token_loc(name));
+        key->as.string.data = copy_token_text(p, name);
+        key->as.string.length = name->length;
+        index = new_expr(p, LIRA_EXPR_INDEX, token_loc(dot));
+        index->as.index.object = expr;
+        index->as.index.key = key;
+        expr = index;
+    }
+    p->depth -= levels;
+    return expr;
+}
+
+/* One method or field default; NULL after reporting an error. */
+static LiraClassMember *parse_class_member(Parser *p) {
+    LiraClassMember *member = (LiraClassMember *)lira_arena_calloc(
+        p->arena, 1u, sizeof(LiraClassMember));
+    const LiraToken *start = peek_token(p);
+    const LiraToken *name;
+    member->loc = token_loc(start);
+    if (match_token(p, TOK_FUNCTION)) {
+        const LiraNameList *param;
+        name = expect_token(p, TOK_IDENT, "method name");
+        if (!name) {
+            return NULL;
+        }
+        member->name = copy_token_text(p, name);
+        if (strcmp(member->name, "__index") == 0) {
+            error_at(p, name, "a class manages '__index' itself");
+            return NULL;
+        }
+        member->method = parse_function_body(p, token_loc(start));
+        if (!member->method) {
+            return NULL;
+        }
+        for (param = member->method->params; param; param = param->next) {
+            if (strcmp(param->name, "self") == 0) {
+                error_at(p, name, "methods receive 'self' automatically");
+                return NULL;
+            }
+        }
+        prepend_param(p, member->method, "self");
+        return member;
+    }
+    if (check_token(p, TOK_IDENT) &&
+        peek_token_at(p, 1u)->type == TOK_ASSIGN) {
+        name = advance_token(p);
+        advance_token(p); /* '=' */
+        member->name = copy_token_text(p, name);
+        if (strncmp(member->name, "__", 2u) == 0) {
+            error_at(p, name, "declare metamethods with 'function'");
+            return NULL;
+        }
+        member->value = parse_expr(p);
+        return member->value ? member : NULL;
+    }
+    {
+        char got[96];
+        describe_token(start, got, sizeof(got));
+        error_at(p, start,
+                 "expected 'function', a field or 'end' in class body, got %s",
+                 got);
+    }
+    return NULL;
+}
+
+static LiraStmt *parse_class_statement(Parser *p, int is_local) {
+    const LiraToken *class_tok = advance_token(p);
+    const LiraToken *name = advance_token(p);
+    LiraStmt *stmt = new_stmt(p, LIRA_STMT_CLASS, token_loc(class_tok));
+    LiraClassMember *tail = NULL;
+    stmt->as.class_stmt.name = copy_token_text(p, name);
+    stmt->as.class_stmt.is_local = is_local;
+    if (match_token(p, TOK_COLON)) {
+        stmt->as.class_stmt.parent = parse_class_parent(p);
+        if (!stmt->as.class_stmt.parent) {
+            return NULL;
+        }
+    }
+    while (!p->failed && !match_token(p, TOK_END)) {
+        const LiraClassMember *other;
+        const LiraToken *start = peek_token(p);
+        LiraClassMember *member;
+        if (match_token(p, TOK_SEMI)) {
+            continue;
+        }
+        member = parse_class_member(p);
+        if (!member) {
+            return NULL;
+        }
+        for (other = stmt->as.class_stmt.members; other; other = other->next) {
+            if (strcmp(other->name, member->name) == 0) {
+                error_at(p, start, "'%s' is declared twice in class '%s'",
+                         member->name, stmt->as.class_stmt.name);
+                return NULL;
+            }
+        }
+        if (tail) {
+            tail->next = member;
+        } else {
+            stmt->as.class_stmt.members = member;
+        }
+        tail = member;
+    }
+    return p->failed ? NULL : stmt;
 }
 
 static LiraStmt *parse_if_statement(Parser *p) {
@@ -1068,6 +1206,9 @@ static LiraStmt *parse_statement(Parser *p) {
             if (is_continue_statement(p)) {
                 const LiraToken *tok = advance_token(p);
                 return new_stmt(p, LIRA_STMT_CONTINUE, token_loc(tok));
+            }
+            if (is_class_statement(p)) {
+                return parse_class_statement(p, 0);
             }
             return parse_expr_statement(p);
     }

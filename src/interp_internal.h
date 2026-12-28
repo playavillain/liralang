@@ -25,6 +25,7 @@ typedef struct {
     size_t ret;           /* stack index of the callee; results go here */
     int want;             /* results expected, -1 = all */
     int nvarargs;         /* extra arguments stored just below base */
+    int construct;        /* a constructor: the result is already at ret */
 } LiraFrame;
 
 typedef struct LiraRoot {
@@ -76,6 +77,7 @@ struct LiraInterpreter {
     char *script_dir;        /* with trailing separator, or NULL */
     LiraTable *loaded;       /* package.loaded */
     LiraValue meta_names[LIRA_MM_COUNT]; /* "__index" and friends */
+    LiraValue init_name;                 /* "init", the constructor */
     struct LiraLoading *loading; /* require() calls in progress */
     size_t sp;               /* live values, scanned by the GC */
     LiraUpvalue *open;       /* open upvalues, highest slot first */
@@ -158,6 +160,13 @@ LiraValue lira_meta_field(const LiraInterpreter *interp, const LiraTable *mt,
 /* The metamethod of a value, nil when it has none. */
 LiraValue lira_meta_of(const LiraInterpreter *interp, LiraValue v,
                        LiraMetaEvent event);
+/* Stores a new class in *slot, which the collector must see. */
+int lira_class_new(LiraInterpreter *vm, LiraTable *parent, LiraValue *slot);
+/* Sets how the instances of a class get their fields. `constants` holds the
+ * class's own literal defaults and is nil when some need code; `defaults` is
+ * that code and `construct` runs it before init. Returns 0 on failure. */
+int lira_class_fields(LiraInterpreter *vm, LiraTable *cls, LiraValue constants,
+                      LiraValue defaults, LiraValue construct);
 int lira_is_callable(const LiraInterpreter *interp, LiraValue v);
 /* Calls handler(args...) above vm->sp and stores the first result. */
 int lira_meta_call(LiraInterpreter *interp, LiraValue handler,

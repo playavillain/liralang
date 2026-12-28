@@ -446,6 +446,8 @@ static int validate_stmt(LiraInterpreter *interp, const LiraStmt *stmt,
             return needs_vm(interp, stmt->loc, "continue statements");
         case LIRA_STMT_FUNCTION:
             return validate_function(interp, stmt->as.function_stmt.function);
+        case LIRA_STMT_CLASS:
+            return needs_vm(interp, stmt->loc, "classes");
         case LIRA_STMT_RETURN:
             return validate_expr_list(interp, stmt->as.return_stmt.values);
         case LIRA_STMT_BREAK:
@@ -1693,6 +1695,7 @@ static Flow exec_stmt_inner(LiraInterpreter *interp, const LiraStmt *stmt,
             return FLOW_BREAK;
         case LIRA_STMT_CONTINUE:
         case LIRA_STMT_COMPOUND:
+        case LIRA_STMT_CLASS:
             break; /* rejected by validation */
     }
     interp_error(interp, stmt->loc, "internal error: unknown statement");

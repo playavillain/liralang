@@ -81,7 +81,12 @@ typedef enum {
     OP_VARARG,       /* copy `...` to slot a; c = count+1; 0 = all */
     OP_SETLIST,      /* table in slot a; store slots above it from key b */
     OP_TFORPREP,     /* a = iterator slot: turn a table into pairs() */
-    OP_TFORTEST      /* a = iterator slot; next word = exit */
+    OP_TFORTEST,     /* a = iterator slot; next word = exit */
+    OP_CLASS,        /* parent or nil -> parent class; a = has a parent */
+    OP_DEFAULTSOF,   /* class -> its field initializer, or nil */
+    OP_CLASSINIT     /* constructor constants -> ; a = class slot,
+                      * b = defaults slot; constants is a table of literal
+                      * defaults, or nil when some are computed */
 } LiraOpcode;
 
 typedef struct {

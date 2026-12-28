@@ -3,6 +3,7 @@
  * Metamethods are called from the middle of an instruction or a builtin, so
  * the call recurses through lira_vm_call (bounded by
  * LIRA_MAX_NATIVE_DEPTH). Operands must be GC-rooted by the caller. */
+#include <stdlib.h>
 #include <string.h>
 
 #include "interp_internal.h"
@@ -24,6 +25,13 @@ int lira_meta_open(LiraInterpreter *vm) {
             return 0;
         }
         vm->meta_names[i] = lira_value_string(name);
+    }
+    {
+        LiraString *init = lira_string_fixed(&vm->gc, "init", 4u);
+        if (!init) {
+            return 0;
+        }
+        vm->init_name = lira_value_string(init);
     }
     return 1;
 }
@@ -47,7 +55,48 @@ static int is_function(LiraValue v) {
 }
 
 int lira_is_callable(const LiraInterpreter *vm, LiraValue v) {
-    return is_function(v) || is_function(lira_meta_of(vm, v, LIRA_MM_CALL));
+    return is_function(v) || (v.type == LIRA_VAL_TABLE && v.as.table->klass) ||
+           is_function(lira_meta_of(vm, v, LIRA_MM_CALL));
+}
+
+int lira_class_new(LiraInterpreter *vm, LiraTable *parent, LiraValue *slot) {
+    LiraTable *cls = lira_table_new(&vm->gc);
+    int i;
+    if (!cls) {
+        return 0;
+    }
+    *slot = lira_value_table(cls); /* rooted before anything else */
+    cls->klass = (LiraClassInfo *)malloc(sizeof *cls->klass);
+    if (!cls->klass) {
+        return 0;
+    }
+    cls->klass->constants = NULL;
+    cls->klass->construct = lira_value_nil();
+    cls->klass->defaults = lira_value_nil();
+    cls->klass->size_hint = 0;
+    if (!lira_table_set(&vm->gc, cls, vm->meta_names[LIRA_MM_INDEX], *slot)) {
+        return 0;
+    }
+    if (!parent) {
+        return 1;
+    }
+    /* Metamethods are read from the metatable itself, never through
+     * __index, so a subclass gets its own copies. */
+    for (i = 0; i < LIRA_MM_COUNT; i++) {
+        LiraValue inherited = lira_meta_field(vm, parent, (LiraMetaEvent)i);
+        if (i != LIRA_MM_INDEX && inherited.type != LIRA_VAL_NIL &&
+            !lira_table_set(&vm->gc, cls, vm->meta_names[i], inherited)) {
+            return 0;
+        }
+    }
+    if (parent->klass) {
+        cls->klass->constants = parent->klass->constants;
+        cls->klass->defaults = parent->klass->defaults;
+    }
+    cls->meta = lira_table_new(&vm->gc);
+    return cls->meta &&
+           lira_table_set(&vm->gc, cls->meta, vm->meta_names[LIRA_MM_INDEX],
+                          lira_value_table(parent));
 }
 
 static LiraValue raw_get(const LiraTable *t, LiraValue key) {
@@ -56,6 +105,44 @@ static LiraValue raw_get(const LiraTable *t, LiraValue key) {
         return lira_table_read_field(t, key);
     }
     return lira_table_get(t, key, &value) ? value : lira_value_nil();
+}
+
+int lira_class_fields(LiraInterpreter *vm, LiraTable *cls, LiraValue constants,
+                      LiraValue defaults, LiraValue construct) {
+    LiraClassInfo *info = cls->klass;
+    const LiraTable *own;
+    LiraTable *all;
+    size_t i;
+    /* Literal defaults can be copied in before any code runs, unless an
+     * ancestor computes some: these have to come after those. */
+    if (constants.type != LIRA_VAL_TABLE ||
+        info->defaults.type != LIRA_VAL_NIL) {
+        info->defaults = defaults;
+        if (defaults.type != LIRA_VAL_NIL) {
+            info->construct = construct;
+        }
+        return 1;
+    }
+    own = constants.as.table;
+    if (!info->constants) {
+        info->constants = own->entry_count ? constants.as.table : NULL;
+        return 1;
+    }
+    all = lira_table_copy_fields(&vm->gc, info->constants,
+                                 info->constants->entry_count +
+                                     own->entry_count);
+    if (!all) {
+        return 0;
+    }
+    for (i = 0; i < own->entry_cap; i++) {
+        if (own->entries[i].state == 1u &&
+            !lira_table_set(&vm->gc, all, own->entries[i].key,
+                            own->entries[i].value)) {
+            return 0;
+        }
+    }
+    info->constants = all;
+    return 1;
 }
 
 int lira_meta_call(LiraInterpreter *vm, LiraValue handler,

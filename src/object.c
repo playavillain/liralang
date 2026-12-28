@@ -203,6 +203,7 @@ LiraTable *lira_table_new(LiraGCState *gc) {
     table->entry_used = 0;
     table->entry_cap = 0;
     table->meta = NULL;
+    table->klass = NULL;
     return table;
 }
 
@@ -667,6 +668,30 @@ LiraTable *lira_table_new_sized(LiraGCState *gc, size_t narray, size_t nhash) {
     if (nhash > 0) {
         (void)table_rehash(gc, table, hash_capacity(nhash));
     }
+    return table;
+}
+
+LiraTable *lira_table_copy_fields(LiraGCState *gc, const LiraTable *source,
+                                  size_t nhash) {
+    size_t count = source->entry_count;
+    LiraTable *table =
+        lira_table_new_sized(gc, 0, nhash > count ? nhash : count);
+    size_t mask, i;
+    if (!table || (count > 0 && !table->entries)) {
+        return NULL;
+    }
+    mask = table->entry_cap - 1u;
+    for (i = 0; i < source->entry_cap; i++) {
+        const LiraTableEntry *old = &source->entries[i];
+        if (old->state == 1u) {
+            size_t j = (size_t)value_hash(old->key) & mask;
+            while (table->entries[j].state == 1u) {
+                j = (j + 1u) & mask;
+            }
+            table->entries[j] = *old;
+        }
+    }
+    table->entry_count = table->entry_used = count;
     return table;
 }
 

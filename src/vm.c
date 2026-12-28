@@ -99,11 +99,91 @@ static int place(LiraValue *dst, const LiraValue *src, int n, int want) {
     return want;
 }
 
+/* object[key] after a raw miss on a table with a metatable. */
+static int index_miss(LiraInterpreter *vm, LiraValue object, LiraValue key,
+                      LiraLoc loc, LiraValue *value) {
+    return lira_meta_lookup(vm, object.as.table, key, value) ||
+           lira_meta_index(vm, object, key, loc, value);
+}
+
+static int precall(LiraInterpreter *vm, size_t func, int nargs, int want,
+                   LiraLoc loc, int *count);
+
+/* Calls the class in stack[func]. The instance takes its place as the result
+ * and is passed to the constructor, whose own results are dropped. Returns as
+ * precall does. */
+static int construct(LiraInterpreter *vm, size_t func, int nargs, int want,
+                     LiraLoc loc, int *count) {
+    LiraValue *base = &vm->stack[func];
+    LiraTable *cls = base->as.table;
+    LiraValue target = cls->klass->construct;
+    LiraTable *object;
+    if (func + (size_t)nargs + 3u + LIRA_STACK_MARGIN > LIRA_STACK_SIZE) {
+        lira_interp_error_at(vm, loc, "stack overflow");
+        return 0;
+    }
+    vm->sp = func + 1u + (size_t)nargs;
+    if (target.type == LIRA_VAL_NIL) {
+        target = lira_table_read_field(cls, vm->init_name);
+        if (target.type == LIRA_VAL_NIL && cls->meta &&
+            !index_miss(vm, *base, vm->init_name, loc, &target)) {
+            return 0;
+        }
+    }
+    if (target.type != LIRA_VAL_NIL) {
+        /* [class args...] -> [class init nil args...], so that the
+         * allocation below finds everything rooted. */
+        memmove(base + 3, base + 1, (size_t)nargs * sizeof(LiraValue));
+        base[1] = target;
+        base[2] = lira_value_nil();
+        vm->sp += 2u;
+    }
+    object = cls->klass->constants
+                 ? lira_table_copy_fields(&vm->gc, cls->klass->constants,
+                                          cls->klass->size_hint)
+                 : lira_table_new_sized(&vm->gc, 0, cls->klass->size_hint);
+    if (!object) {
+        lira_interp_error_at(vm, loc, "out of memory");
+        return 0;
+    }
+    object->meta = cls;
+    *base = lira_value_table(object);
+    if (target.type == LIRA_VAL_NIL) {
+        *count = place(base, base, 1, want);
+        return 2;
+    }
+    base[2] = *base;
+    if (target.type == LIRA_VAL_CLOSURE && target.as.closure->proto) {
+        LiraFrame *frame;
+        if (!precall(vm, func + 1u, nargs + 1, want, loc, count)) {
+            return 0;
+        }
+        frame = &vm->frames[vm->nframes - 1];
+        frame->ret = func;
+        frame->construct = 1;
+        return 1;
+    }
+    /* A builtin or a callable object as `init`. */
+    if (lira_vm_call(vm, func + 1u, nargs + 1, 0) < 0) {
+        if (vm->error->line == 0) {
+            vm->error->line = loc.line;
+            vm->error->column = loc.column;
+            lira_vm_error_source(vm);
+        }
+        return 0;
+    }
+    *count = place(base, base, 1, want);
+    return 2;
+}
+
 /* Starts a call of stack[func]. Returns 1 when a frame was pushed, 2 when a
  * builtin already ran (its results are in place, *count of them), 0 on error. */
 static int precall(LiraInterpreter *vm, size_t func, int nargs, int want,
                    LiraLoc loc, int *count) {
     LiraValue *callee = &vm->stack[func];
+    if (callee->type == LIRA_VAL_TABLE && callee->as.table->klass) {
+        return construct(vm, func, nargs, want, loc, count);
+    }
     if (callee->type == LIRA_VAL_TABLE && lira_is_callable(vm, *callee)) {
         /* __call: the table becomes the handler's first argument. */
         if (func + (size_t)nargs + 2u + LIRA_STACK_MARGIN > LIRA_STACK_SIZE) {
@@ -157,6 +237,7 @@ static int precall(LiraInterpreter *vm, size_t func, int nargs, int want,
         frame->ret = func;
         frame->want = want;
         frame->nvarargs = extra;
+        frame->construct = 0;
         heat(vm, proto);
         return 1;
     }
@@ -191,11 +272,14 @@ static int precall(LiraInterpreter *vm, size_t func, int nargs, int want,
     return 0;
 }
 
-/* object[key] after a raw miss on a table with a metatable. */
-static int index_miss(LiraInterpreter *vm, LiraValue object, LiraValue key,
-                      LiraLoc loc, LiraValue *value) {
-    return lira_meta_lookup(vm, object.as.table, key, value) ||
-           lira_meta_index(vm, object, key, loc, value);
+/* Remembers how many fields a constructor set, to size the next instance. */
+static void note_size(LiraValue instance) {
+    const LiraTable *object = instance.as.table;
+    if (instance.type == LIRA_VAL_TABLE && object->meta &&
+        object->meta->klass) {
+        size_t n = object->entry_count;
+        object->meta->klass->size_hint = n < 64u ? n : 64u;
+    }
 }
 
 /* Runs frames until only `entry` of them remain. */
@@ -722,7 +806,10 @@ static int execute(LiraInterpreter *vm, int entry) {
                 if (vm->open && vm->open->slot >= frame->base) {
                     lira_vm_close_upvalues(vm, frame->base);
                 }
-                if (n == 1 && frame->want == 1) {
+                if (frame->construct) {
+                    note_size(*dst);
+                    count = place(dst, dst, 1, frame->want);
+                } else if (n == 1 && frame->want == 1) {
                     *dst = *first;
                     count = 1;
                 } else {
@@ -766,7 +853,7 @@ static int execute(LiraInterpreter *vm, int entry) {
                 LiraValue *slot = slots + LIRA_ARG(instr);
                 /* A table is walked with pairs(), unless it is callable and
                  * has no __pairs: then it is the iterator. */
-                if (slot->type == LIRA_VAL_TABLE &&
+                if (slot->type == LIRA_VAL_TABLE && !slot->as.table->klass &&
                     lira_is_callable(vm, *slot) &&
                     lira_meta_of(vm, *slot, LIRA_MM_PAIRS).type ==
                         LIRA_VAL_NIL) {
@@ -800,6 +887,38 @@ static int execute(LiraInterpreter *vm, int entry) {
                 }
                 break;
             }
+            case OP_CLASS: {
+                LiraTable *parent = NULL;
+                if (LIRA_ARG(instr)) {
+                    if (top[-1].type != LIRA_VAL_TABLE) {
+                        THROW("class parent must be a table, got %s",
+                              lira_value_type_name(top[-1].type));
+                    }
+                    parent = top[-1].as.table;
+                }
+                *top++ = lira_value_nil();
+                SYNC();
+                if (!lira_class_new(vm, parent, &top[-1])) {
+                    THROW("out of memory");
+                }
+                break;
+            }
+            case OP_DEFAULTSOF:
+                top[-1] = top[-1].type == LIRA_VAL_TABLE &&
+                                  top[-1].as.table->klass
+                              ? top[-1].as.table->klass->defaults
+                              : lira_value_nil();
+                break;
+            case OP_CLASSINIT:
+                /* The slot is the compiler's own, so it holds the class. */
+                SYNC();
+                if (!lira_class_fields(vm, slots[LIRA_ARG(instr)].as.table,
+                                       top[-1], slots[LIRA_B(instr)],
+                                       top[-2])) {
+                    THROW("out of memory");
+                }
+                top -= 2;
+                break;
 #if defined(__GNUC__) || defined(__clang__)
             default: /* the compiler emits no other opcodes */
                 __builtin_unreachable();
@@ -854,6 +973,7 @@ int lira_vm_run(LiraInterpreter *vm, LiraProto *proto, LiraError *error) {
     frame->ret = 0;
     frame->want = 0;
     frame->nvarargs = 0;
+    frame->construct = 0;
     vm->nframes = 1;
     vm->sp = 1;
     heat(vm, proto);

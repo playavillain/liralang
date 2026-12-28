@@ -189,8 +189,67 @@ function Enemy:hit(damage) self.hp -= damage end
 без метаметодов; цепочка метаметодов, вызывающих друг друга, обрывается с
 ошибкой "stack overflow" примерно на 150 уровнях. Под `--tree` не работают.
 
+## Классы
+
+```lua
+class Entity
+  alive = true            -- значения полей по умолчанию
+  tags = {}               -- своя таблица у каждого объекта
+
+  function init(name)     -- конструктор
+    self.name = name
+  end
+
+  function describe()
+    return "entity " .. self.name
+  end
+
+  function __tostring()
+    return self:describe()
+  end
+end
+
+class Enemy : Entity
+  hp = 100
+
+  function init(name, damage)
+    super.init(name)
+    self.damage = damage
+  end
+
+  function describe()
+    return "enemy " .. super.describe()
+  end
+end
+
+local orc = Enemy("orc", 5)
+print(orc, orc.hp)        -- enemy entity orc   100
+```
+
+- `class Имя`, `class Имя : Родитель` или `local class Имя`. Как и
+  `function Имя`, `class` без `local` присваивает глобальную переменную, если
+  в области видимости нет локальной с таким именем.
+- В теле класса — методы (`function имя(...) ... end`) и значения полей по
+  умолчанию (`имя = значение`). `self` в методах объявлять не нужно.
+- Вызов класса создаёт объект: сначала значения полей (сперва родителя, затем
+  свои, по порядку), потом `init` получает аргументы. В значении по умолчанию
+  можно читать `self`. То, что возвращает `init`, отбрасывается.
+- `super.имя(...)` или `super:имя(...)` вызывает метод родителя для текущего
+  объекта.
+- Метаметоды пишутся как методы с обычными именами: `__add`, `__eq`,
+  `__tostring` и так далее. Наследник получает те, что есть у родителя в момент
+  объявления наследника. `__index` класс занимает сам.
+- Класс — это таблица, и она же метатаблица своих объектов:
+  `getmetatable(orc) == Enemy`. Поля и методы можно добавить позже
+  (`function Enemy:roar() ... end`, `Enemy.count = 0`).
+- `class` и `super` не зарезервированы; `super` означает родителя только в
+  теле класса.
+
+Под `--tree` не работают.
+
 ## Расширения языка
 
+- классы, описаны выше;
 - множественные возвраты, `...`, `for ... in`;
 - `+= -= *= /= //= %= ^= ..=`;
 - `continue` (кроме `repeat ... until`);

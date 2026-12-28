@@ -43,7 +43,7 @@ int main(void) {
     static const char *const names[] = {"fib",    "primes",  "loop",
                                         "tables", "fields",  "methods",
                                         "calls",  "records", "strings",
-                                        "objects"};
+                                        "objects", "classes"};
     size_t n;
     printf("%-8s %9s %9s %9s %11s\n", "script", "tree, s", "vm, s", "jit, s",
            "jit vs vm");
@@ -66,7 +66,8 @@ int main(void) {
         length = fread(source, 1, sizeof source - 1, file);
         source[length] = '\0';
         fclose(file);
-        tree = strstr(source, "setmetatable") == NULL; /* needs the VM */
+        /* Metatables and classes need the VM. */
+        tree = !strstr(source, "setmetatable") && !strstr(source, "\nclass ");
         for (i = 0; i < 3; i++) {
             for (mode = tree ? 0 : 1; mode < 3; mode++) {
                 double s = run(source, mode ? LIRA_EXEC_VM : LIRA_EXEC_TREE,

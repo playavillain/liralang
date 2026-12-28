@@ -592,6 +592,55 @@ static void test_gc_metatables(void) {
     fixture_free(&f);
 }
 
+/* A class keeps its parent, defaults and constructor alive, and allocations
+ * in the middle of a construction lose nothing. */
+static void test_gc_classes(void) {
+    InterpFixture f;
+
+    if (!fixture_init(&f)) {
+        CHECK(0);
+        return;
+    }
+    RUN_OK(&f,
+           "do\n"
+           "  local class Base\n"
+           "    name = 'b' .. 'ase'\n"
+           "    function hello() return 'hi ' .. self.name end\n"
+           "    function __add(n) return {self.name .. n} end\n"
+           "  end\n"
+           "  local class Mid : Base\n"
+           "    kind = 'm' .. 'id'\n"
+           "    size = 3\n"
+           "  end\n"
+           "  local class Lit : Base\n"
+           "    word = 'a literal longer than the forty bytes of short strings'\n"
+           "    n = 2\n"
+           "  end\n"
+           "  class Lit2 : Lit other = 'x' end\n"
+           "  local class Kid : Mid\n"
+           "    list = {'x' .. 'y'}\n"
+           "    function init(n) self.n = 'n' .. n end\n"
+           "  end\n"
+           "  kept = Kid\n"
+           "end\n");
+    lira_interp_collect_garbage(f.interp);
+    RUN_OK(&f,
+           "for i = 1, 2000 do\n"
+           "  local o = kept(i)\n"
+           "  assert(o.n == 'n' .. i and o.list[1] == 'xy')\n"
+           "  assert(o.kind == 'mid' and o.size == 3)\n"
+           "  local l = Lit2()\n"
+           "  assert(#l.word > 40 and l.n == 2 and l.other == 'x')\n"
+           "  assert(o:hello() == 'hi base' and (o + 1)[1] == 'base1')\n"
+           "  getmetatable(o).init = i % 2 == 0 and function(s, n)\n"
+           "    kept.init = nil\n"
+           "    for j = 1, 3 do local t = {n .. j} end\n"
+           "    s.n = 'n' .. n\n"
+           "  end or function(s, n) s.n = 'n' .. n end\n"
+           "end\n");
+    fixture_free(&f);
+}
+
 int main(void) {
     test_direct_table_api();
     test_direct_gc_and_marking();
@@ -600,5 +649,6 @@ int main(void) {
     test_gc_closures_and_calls();
     test_gc_table_churn();
     test_gc_metatables();
+    test_gc_classes();
     return test_summary("test_gc");
 }

@@ -27,6 +27,15 @@ typedef struct LiraTableEntry {
     unsigned char state; /* 0 = empty, 1 = alive, 2 = tombstone */
 } LiraTableEntry;
 
+/* What a table made by `class` keeps besides its fields. Lira code cannot
+ * reach these functions. */
+typedef struct LiraClassInfo {
+    LiraTable *constants; /* literal defaults, copied into new instances */
+    LiraValue construct; /* (self, ...): computed defaults, then init; or nil */
+    LiraValue defaults;  /* (self): computed defaults, shared with subclasses */
+    size_t size_hint;    /* keys the last instance ended up with */
+} LiraClassInfo;
+
 struct LiraTable {
     LiraGC gc;
     LiraValue *array;
@@ -37,6 +46,7 @@ struct LiraTable {
     size_t entry_used;  /* alive + tombstones */
     size_t entry_cap;
     LiraTable *meta;    /* metatable, or NULL */
+    LiraClassInfo *klass; /* classes only, else NULL */
 };
 
 #define LIRA_BUFFER_LIMIT ((size_t)1 << 28) /* 256 MiB */
@@ -95,6 +105,10 @@ LiraString *lira_string_fixed(LiraGCState *gc, const char *data,
 /* A long string (length > LIRA_SHORT_STRING) for the caller to fill. */
 LiraString *lira_string_alloc(LiraGCState *gc, size_t length);
 LiraTable *lira_table_new(LiraGCState *gc);
+/* A new table with the string keys of `source`, which has no others, and room
+ * for `nhash` keys in all. `source` must be reachable by the collector. */
+LiraTable *lira_table_copy_fields(LiraGCState *gc, const LiraTable *source,
+                                  size_t nhash);
 /* `length` zero bytes. */
 LiraBuffer *lira_buffer_new(LiraGCState *gc, size_t length);
 /* Grows (or keeps) the length, zero-filling; 0 on failure. */

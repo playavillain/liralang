@@ -39,6 +39,7 @@ const char *lira_stmt_kind_name(LiraStmtKind kind) {
         case LIRA_STMT_BREAK: return "break";
         case LIRA_STMT_CONTINUE: return "continue";
         case LIRA_STMT_COMPOUND: return "compound";
+        case LIRA_STMT_CLASS: return "class";
     }
     return "?";
 }
@@ -368,6 +369,32 @@ static void dump_stmt_inline(FILE *out, const LiraStmt *stmt) {
             dump_expr(out, stmt->as.compound.value);
             fputc(')', out);
             break;
+        case LIRA_STMT_CLASS: {
+            const LiraClassMember *m;
+            fprintf(out, "(%s %s", stmt->as.class_stmt.is_local
+                                       ? "local-class" : "class",
+                    stmt->as.class_stmt.name);
+            if (stmt->as.class_stmt.parent) {
+                fputs(" (parent ", out);
+                dump_expr(out, stmt->as.class_stmt.parent);
+                fputc(')', out);
+            }
+            for (m = stmt->as.class_stmt.members; m; m = m->next) {
+                if (m->method) {
+                    fprintf(out, " (method %s ", m->name);
+                    dump_name_list(out, "params", m->method->params);
+                    fprintf(out, " (vararg %s) ",
+                            vararg_word(m->method->is_vararg));
+                    dump_inline_block(out, m->method->body);
+                } else {
+                    fprintf(out, " (field %s ", m->name);
+                    dump_expr(out, m->value);
+                }
+                fputc(')', out);
+            }
+            fputc(')', out);
+            break;
+        }
     }
 }
 
@@ -423,6 +450,7 @@ static void dump_stmt(FILE *out, const LiraStmt *stmt, int indent) {
         case LIRA_STMT_BREAK:
         case LIRA_STMT_CONTINUE:
         case LIRA_STMT_COMPOUND:
+        case LIRA_STMT_CLASS:
             print_indent(out, indent);
             dump_stmt_inline(out, stmt);
             break;

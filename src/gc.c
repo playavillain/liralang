@@ -59,6 +59,13 @@ static void gc_mark_children(LiraGCState *gc, LiraGC *object) {
             if (table->meta) {
                 lira_gc_mark_object(gc, &table->meta->gc);
             }
+            if (table->klass) {
+                if (table->klass->constants) {
+                    lira_gc_mark_object(gc, &table->klass->constants->gc);
+                }
+                lira_gc_mark_value(gc, table->klass->construct);
+                lira_gc_mark_value(gc, table->klass->defaults);
+            }
             for (i = 0; i < table->array_len; i++) {
                 lira_gc_mark_value(gc, table->array[i]);
             }
@@ -163,6 +170,7 @@ static void gc_destroy_object(LiraGC *object) {
             LiraTable *table = (LiraTable *)object;
             free(table->array);
             free(table->entries);
+            free(table->klass);
             break;
         }
         case LIRA_GC_CLOSURE:

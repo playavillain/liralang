@@ -1635,6 +1635,169 @@ static void test_ffi(void) {
         "false\nfalse\nfalse\nfalse\n");
 }
 
+/* `class` builds on metatables, so it needs the VM too. */
+static void test_classes(void) {
+    if (test_mode == LIRA_EXEC_TREE) {
+        expect_error("class A end", 1, 1,
+                     "classes are not supported yet by --tree");
+        return;
+    }
+    /* Field defaults, init, methods, inheritance and super. */
+    expect_output(
+        "class Entity\n"
+        "  alive = true\n"
+        "  tags = {}\n"
+        "  function init(name) self.name = name end\n"
+        "  function describe() return 'entity ' .. self.name end\n"
+        "  function __tostring() return self:describe() end\n"
+        "end\n"
+        "class Enemy : Entity\n"
+        "  hp = 100\n"
+        "  function init(name, dmg) super.init(name) self.dmg = dmg end\n"
+        "  function describe() return 'enemy ' .. super.describe() end\n"
+        "  function hit(n) self.hp -= n end\n"
+        "end\n"
+        "local class Boss : Enemy\n"
+        "  phase = 1\n"
+        "  function hit(n) super:hit(n / 2) end\n"
+        "end\n"
+        "local e, b = Enemy('orc', 5), Boss('dragon', 50)\n"
+        "for i = 1, 5 do e:hit(2) b:hit(4) end\n"
+        "print(e, e.hp, e.dmg, e.alive, e.phase, getmetatable(e) == Enemy)\n"
+        "print(b, b.hp, b.phase, b.tags == e.tags, rawget(Boss, 'phase'))\n",
+        "enemy entity orc\t90\t5\ttrue\tnil\ttrue\n"
+        "enemy entity dragon\t90\t1\tfalse\tnil\n");
+    /* A class without init or defaults; a class is a table. */
+    expect_output(
+        "class P end local p = P(1, 2) print(getmetatable(p) == P, "
+        "getmetatable(P), next(p), type(P), type(p))\n"
+        "class Q : P end print(getmetatable(getmetatable(Q())).__index == P)\n",
+        "true\tnil\tnil\ttable\ttable\ntrue\n");
+    /* Metamethods declared in a class are inherited. */
+    expect_output(
+        "class Vec\n"
+        "  function init(x) self.x = x end\n"
+        "  function __add(o) return Vec(self.x + o.x) end\n"
+        "  function __eq(o) return self.x == o.x end\n"
+        "  function __lt(o) return self.x < o.x end\n"
+        "  function __len() return self.x end\n"
+        "  function __call(k) return self.x * k end\n"
+        "end\n"
+        "class Sub : Vec end\n"
+        "local s = Sub(1) + Sub(2)\n"
+        "print(s.x, s == Vec(3), Sub(1) < Sub(2), #Sub(9), Sub(4)(10), "
+        "getmetatable(s) == Vec)\n",
+        "3\ttrue\ttrue\t9\t40\ttrue\n");
+    /* Constructing from a constructor does not use the C stack. */
+    expect_output(
+        "class Node\n"
+        "  function init(n) self.n = n if n > 0 then self.next = Node(n - 1) "
+        "end end\n"
+        "end\n"
+        "class Deep : Node x = 1 end\n"
+        "local function len(node) local c = 0 while node do c += 1 "
+        "node = node.next end return c end\n"
+        "print(len(Node(3000)), len(Deep(2000)))\n",
+        "3001\t2001\n");
+    /* Hot construction, with and without defaults. */
+    expect_output(
+        "class A function init(v) self.v = v end end\n"
+        "class B : A k = 2 end\n"
+        "local sum = 0\n"
+        "for i = 1, 20000 do sum += A(i).v + B(i).k end\n"
+        "print(sum)\n",
+        "200050000\n");
+    /* Varargs, several classes from one function, captured loop locals. */
+    expect_output(
+        "class V function init(...) self.n = select('#', ...) end end\n"
+        "local function make(step)\n"
+        "  local class C\n"
+        "    n = step\n"
+        "    function add() self.n += step return self end\n"
+        "  end\n"
+        "  return C\n"
+        "end\n"
+        "local A, B = make(1), make(10)\n"
+        "print(V(1, nil, 3).n, A():add().n, B():add().n, A == B)\n"
+        "local made = {}\n"
+        "for i = 1, 3 do local class K v = i w = self.v * 2 end made[i] = K "
+        "end\n"
+        "print(made[1]().w, made[2]().w, made[3]().w)\n",
+        "3\t2\t20\tfalse\n2\t4\t6\n");
+    /* super is the parent of the class being written. */
+    expect_output(
+        "class A function who() return 'A' .. self.v end "
+        "function pair(x, y) return x, y end end\n"
+        "class B : A v = 1 function who() local f = function() "
+        "return super.who() end return 'B' .. f() end\n"
+        "  function pair(...) return super.pair(...) end end\n"
+        "class C : B function who() return 'C' .. super.who() end end\n"
+        "print(C():who(), B():pair(1, 2))\n",
+        "CBA1\t1\t2\n");
+    /* Literal defaults are copied in; computed ones run as code. Either way
+     * the nearest declaration wins and instances do not share them. */
+    expect_output(
+        "class A x = 1 y = 'a' z = -2 t = false end\n"
+        "class B : A y = 'b' w = {} end\n"
+        "class C : B x = 3 end\n"
+        "class D : A x = 4 z = nil end\n"
+        "class E : D v = 5 end\n"
+        "class F : A x = 9 extra = 'f' end\n"
+        "local function show(o) print(o.x, o.y, o.z, o.t, o.v, o.extra) end\n"
+        "local a = A() a.x = 100\n"
+        "for _ = 1, 200 do A() B() C() D() E() F() end\n"
+        "show(A()) show(B()) show(C()) show(D()) show(E()) show(F())\n"
+        "print(B().w ~= B().w, C().w ~= nil)\n",
+        "1\ta\t-2\tfalse\tnil\tnil\n"
+        "1\tb\t-2\tfalse\tnil\tnil\n"
+        "3\tb\t-2\tfalse\tnil\tnil\n"
+        "4\ta\tnil\tfalse\tnil\tnil\n"
+        "4\ta\tnil\tfalse\t5\tnil\n"
+        "9\ta\t-2\tfalse\tnil\tf\n"
+        "true\ttrue\n");
+    /* Instances that outgrow their defaults, or drop them. */
+    expect_output(
+        "class G a = 1 b = 2\n"
+        "  function init(n) self.a = nil for i = 1, n do self['k' .. i] = i "
+        "end end\n"
+        "end\n"
+        "local function count(o) local c = 0 for _ in pairs(o) do c += 1 end "
+        "return c end\n"
+        "print(count(G(100)), count(G(0)), count(G(3)), G(2).b)\n",
+        "101\t1\t4\t2\n");
+    /* `class` and `super` are still ordinary names elsewhere. */
+    expect_output(
+        "local class = 5 local super = 3 print(class + super)\n"
+        "class = print class 's'\n",
+        "8\ns\n");
+    /* init may be added later, be a builtin, or come from __index. */
+    expect_output(
+        "class L end function L.init(self, v) self.v = v end print(L(7).v)\n"
+        "class N end N.init = rawset print(type(N('k', 1).k), N('k', 2).k)\n"
+        "class I x = 4 end setmetatable(I, {__index = function(_, k)\n"
+        "  if k == 'init' then return function(s) s.y = s.x end end end})\n"
+        "print(I().y)\n"
+        "class R function init() return 99 end end print(type(R()))\n"
+        "print(pcall(function() return R().nope.x end))\n"
+        "print((pcall(R)))\n",
+        "7\nnumber\t2\n4\ntable\n"
+        "false\t7:39: attempt to index a nil value\ntrue\n");
+    expect_error("class A : missing end", 1, 1,
+                 "class parent must be a table, got nil");
+    expect_error("class A : A end", 1, 1, "class parent must be a table");
+    expect_error("class A function f() return super.f() end end", 1, 29,
+                 "'super' used in a class that has no parent");
+    expect_error("class B end class A : B function f() super() end end", 1, 43,
+                 "call the parent's method as super.name(...)");
+    expect_error("class B end class A : B function f() super = 1 end end", 1,
+                 38, "cannot assign to 'super'");
+    expect_error("class A end A.init = 5 A()", 1, 25,
+                 "attempt to call a number value");
+    expect_error("class A function init() A() end end A()", 1, 26,
+                 "stack overflow");
+    expect_error("class A end A.init = A A()", 1, 25, "stack overflow");
+}
+
 int main(void) {
     int pass;
     for (pass = 0; pass < 3; pass++) {
@@ -1662,6 +1825,7 @@ int main(void) {
         test_native_paths();
         test_fast_paths();
         test_metatables();
+        test_classes();
         test_language_additions();
         test_os_realtime();
         test_buffer();

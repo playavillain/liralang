@@ -180,8 +180,67 @@ directly, without metamethods; a metamethod that keeps triggering another one
 stops with "stack overflow" after about 150 levels. Not available under
 `--tree`.
 
+## Classes
+
+```lua
+class Entity
+  alive = true            -- field defaults
+  tags = {}               -- a new table for every object
+
+  function init(name)     -- the constructor
+    self.name = name
+  end
+
+  function describe()
+    return "entity " .. self.name
+  end
+
+  function __tostring()
+    return self:describe()
+  end
+end
+
+class Enemy : Entity
+  hp = 100
+
+  function init(name, damage)
+    super.init(name)
+    self.damage = damage
+  end
+
+  function describe()
+    return "enemy " .. super.describe()
+  end
+end
+
+local orc = Enemy("orc", 5)
+print(orc, orc.hp)        -- enemy entity orc   100
+```
+
+- `class Name`, `class Name : Parent` or `local class Name`. As with
+  `function Name`, a `class` without `local` assigns a global, unless a local
+  of that name is in scope.
+- The body holds methods (`function name(...) ... end`) and field defaults
+  (`name = value`). Methods receive `self` without declaring it.
+- Calling the class makes an object: the defaults are set (the parent's first,
+  then the class's own, in order), then `init` gets the arguments. A default may
+  read `self`. What `init` returns is ignored.
+- `super.name(...)` or `super:name(...)` calls the parent's method on the
+  current object.
+- Metamethods are methods with their usual names: `__add`, `__eq`,
+  `__tostring` and so on. A subclass gets those its parent has when the
+  subclass is declared. `__index` belongs to the class itself.
+- A class is a table and is the metatable of its objects:
+  `getmetatable(orc) == Enemy`. Members can be added later
+  (`function Enemy:roar() ... end`, `Enemy.count = 0`).
+- `class` and `super` are not reserved words; `super` means the parent only
+  inside a class body.
+
+Not available under `--tree`.
+
 ## Language extensions over the core
 
+- classes, described above;
 - multiple returns, `...`, `for ... in`;
 - `+= -= *= /= //= %= ^= ..=`;
 - `continue` (except in `repeat ... until`);

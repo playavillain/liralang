@@ -29,6 +29,7 @@ end
 
 - Functions and closures, tables, method calls, multiple returns, varargs
 - Metatables and metamethods, as in Lua
+- Classes with inheritance, `super` and field defaults
 - Compound assignment (`+=`, `..=`, …), `continue`, `!=`
 - Bytecode VM with a JIT for hot code on x86_64 (Windows and System V)
 - Standard library: `math`, `string`, `table`, `os`, `file`, `bit`
